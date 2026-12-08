@@ -6,10 +6,10 @@ switch, a multi-source news collector, a veto-only AI analyst (Claude), and n8n 
 - Architecture: https://claude.ai/artifact/VgmShZAP51nHhJgMKmRSZR
 - Build checklist (follow this): https://claude.ai/artifact/FM81KuHDQwGFQ37JxFw9sz
 
-> **The strategy in `freqtrade/user_data/strategies/TradelineStrategy.py` is a placeholder** (EMA 20/50
-> cross). It exists to prove the plumbing in dry run. Replace its entry and exit logic with a strategy you
-> have backtested before going live. Keep `confirm_trade_entry`, `bot_loop_start` and `custom_exit`:
-> they are the safety checks.
+> **The strategy in `freqtrade/user_data/strategies/TradelineStrategy.py` is a first version**: trend
+> following on 1h with a 4h trend filter, long and short, ATR trailing stop. Its numbers are starting
+> values. Backtest it (below) and dry-run it before real money. Keep `confirm_trade_entry`,
+> `bot_loop_start` and `custom_exit`: they are the safety checks.
 
 ## What runs
 
@@ -56,6 +56,17 @@ Change limits, for example a 2% daily loss:
 ```bash
 docker compose exec postgres psql -U postgres -d trading -c "update control.bot_state set daily_loss_pct = 2"
 ```
+
+## Backtesting
+
+```bash
+bin/backtest              # downloads Bybit 1h/4h history since 2023 and backtests (5-15 min the first time)
+bin/backtest 20250101-    # a shorter or different range
+```
+
+Runs in a separate container; the live bot keeps running. Look at total profit, max drawdown, number of
+trades, win rate and the monthly breakdown. Results include Bybit fees and funding but not slippage, so
+treat them as optimistic. After changing the strategy: `docker compose restart freqtrade`.
 
 ## Setup
 

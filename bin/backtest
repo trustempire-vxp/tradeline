@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Backtests the strategy on Bybit history in a throwaway container (the running bot is not touched).
+#   bin/backtest                 from 2023-01-01 to now
+#   bin/backtest 20250101-       custom range (YYYYMMDD-YYYYMMDD)
+source "$(dirname "$0")/_lib.sh"
+TR="${1:-20230101-}"
+FT=(docker compose run --rm --no-deps -e PG_GUARD_DSN= freqtrade)
+CFG=(--config user_data/config.json --config user_data/secrets.json)
+"${FT[@]}" download-data "${CFG[@]}" --timerange "$TR" --timeframes 1h 4h --trading-mode futures
+"${FT[@]}" backtesting "${CFG[@]}" --strategy TradelineStrategy --timerange "$TR" \
+  --breakdown month --export trades --cache none

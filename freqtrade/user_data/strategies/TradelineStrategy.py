@@ -1,22 +1,34 @@
 """
-TradelineStrategy: a PLACEHOLDER strategy that proves the plumbing in dry run.
+TradelineStrategy: trend following on BTC and ETH perpetuals, long and short.
 
-Replace the entry/exit logic (populate_* methods) with your own before going live.
-Keep the safety parts untouched:
+Idea: trade only in the direction of the 4h trend, enter on a 1h breakout, let winners run
+with an ATR trailing stop, and cut losers at a fixed ATR distance.
+  - 4h regime: EMA50 above EMA200 and price above EMA50 = long only; the reverse = short only.
+  - 1h entry: close breaks the previous 20-candle high (low for shorts), with ADX > 20.
+  - Exit: close back through the 10-candle low (high for shorts), or the stop.
+  - Stop: 2.5 x ATR at entry, trailing at 3 x ATR once in profit; hard cap 8%. Held on Bybit.
+  - No take-profit: trends pay for the many small losses.
+Starting values only. Backtest before trusting them (see README, "Backtesting").
+
+Safety parts, do not remove:
   - confirm_trade_entry(): kill switch, watchdog liveness, AI vetoes, event blackouts (fails closed)
   - bot_loop_start(): price guard for sudden moves
   - protections: CooldownPeriod, StoplossGuard, MaxDrawdown
   - leverage(): fixed low leverage
   - stop-loss held on Bybit (config: order_types.stoploss_on_exchange = true)
+These live checks are skipped in backtesting, where there is no live database or news.
 """
 import logging
 import os
 from datetime import datetime, timedelta, timezone
 
 import psycopg
+import talib.abstract as ta
 from pandas import DataFrame
 
-from freqtrade.strategy import IStrategy
+from freqtrade.enums import RunMode
+from freqtrade.persistence import Trade
+from freqtrade.strategy import IStrategy, informative, stoploss_from_absolute
 
 logger = logging.getLogger(__name__)
 
@@ -42,15 +54,23 @@ EXIT_EVENT_SQL = """
 class TradelineStrategy(IStrategy):
     INTERFACE_VERSION = 3
 
-    timeframe = "15m"
-    can_short = False                 # placeholder is long-only
-    startup_candle_count = 60
+    timeframe = "1h"
+    can_short = True
+    startup_candle_count = 900        # warm-up so the 4h EMA200 is ready (200 x 4h = 800h)
     process_only_new_candles = True
 
-    minimal_roi = {"0": 0.04}
-    stoploss = -0.03                  # placed on Bybit as a stop order
+    minimal_roi = {"0": 100}          # no take-profit: exits come from the trailing stop or exit signal
+    stoploss = -0.08                  # hard cap; the ATR stop below is usually tighter
+    use_custom_stoploss = True
     trailing_stop = False
     use_exit_signal = True
+
+    # --- strategy parameters (starting values) ---
+    BREAKOUT_LEN = 20
+    EXIT_LEN = 10
+    ADX_MIN = 20
+    ATR_STOP = 2.5
+    ATR_TRAIL = 3.0
 
     # --- safety settings (starting values, tune in dry run) ---
     LEVERAGE = 1.0
@@ -64,33 +84,69 @@ class TradelineStrategy(IStrategy):
     def protections(self):
         return [
             {"method": "CooldownPeriod", "stop_duration_candles": 2},
-            {"method": "StoplossGuard", "lookback_period_candles": 24,
-             "trade_limit": 3, "stop_duration_candles": 24, "only_per_pair": False},
-            {"method": "MaxDrawdown", "lookback_period_candles": 96, "trade_limit": 5,
-             "stop_duration_candles": 96, "max_allowed_drawdown": 0.08},
+            {"method": "StoplossGuard", "lookback_period_candles": 48,
+             "trade_limit": 4, "stop_duration_candles": 12, "only_per_pair": False},
+            {"method": "MaxDrawdown", "lookback_period_candles": 168, "trade_limit": 5,
+             "stop_duration_candles": 24, "max_allowed_drawdown": 0.08},
         ]
 
+    def _live(self) -> bool:
+        return self.dp is not None and self.dp.runmode in (RunMode.LIVE, RunMode.DRY_RUN)
+
     def informative_pairs(self):
+        if not self._live():
+            return []                 # 1m data is only for the live price guard
         pairs = set(self.dp.current_whitelist()) | {"BTC/USDT:USDT"}
         return [(p, "1m") for p in pairs]
 
-    # ---------- placeholder signals: replace with your strategy ----------
+    # ---------- signals ----------
+    @informative("4h")
+    def populate_indicators_4h(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        dataframe["ema50"] = ta.EMA(dataframe, timeperiod=50)
+        dataframe["ema200"] = ta.EMA(dataframe, timeperiod=200)
+        return dataframe
+
     def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
-        dataframe["ema_fast"] = dataframe["close"].ewm(span=20, adjust=False).mean()
-        dataframe["ema_slow"] = dataframe["close"].ewm(span=50, adjust=False).mean()
+        dataframe["atr"] = ta.ATR(dataframe, timeperiod=14)
+        dataframe["adx"] = ta.ADX(dataframe, timeperiod=14)
+        dataframe["hh"] = dataframe["high"].rolling(self.BREAKOUT_LEN).max().shift(1)
+        dataframe["ll"] = dataframe["low"].rolling(self.BREAKOUT_LEN).min().shift(1)
+        dataframe["exit_low"] = dataframe["low"].rolling(self.EXIT_LEN).min().shift(1)
+        dataframe["exit_high"] = dataframe["high"].rolling(self.EXIT_LEN).max().shift(1)
         return dataframe
 
     def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
-        cross_up = (dataframe["ema_fast"] > dataframe["ema_slow"]) & (
-            dataframe["ema_fast"].shift(1) <= dataframe["ema_slow"].shift(1))
-        dataframe.loc[cross_up & (dataframe["volume"] > 0), ["enter_long", "enter_tag"]] = (1, "ema_cross")
+        up = (dataframe["ema50_4h"] > dataframe["ema200_4h"]) & (dataframe["close"] > dataframe["ema50_4h"])
+        down = (dataframe["ema50_4h"] < dataframe["ema200_4h"]) & (dataframe["close"] < dataframe["ema50_4h"])
+        strong = dataframe["adx"] > self.ADX_MIN
+        live = dataframe["volume"] > 0
+        dataframe.loc[up & strong & live & (dataframe["close"] > dataframe["hh"]),
+                      ["enter_long", "enter_tag"]] = (1, "breakout_long")
+        dataframe.loc[down & strong & live & (dataframe["close"] < dataframe["ll"]),
+                      ["enter_short", "enter_tag"]] = (1, "breakout_short")
         return dataframe
 
     def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
-        cross_down = (dataframe["ema_fast"] < dataframe["ema_slow"]) & (
-            dataframe["ema_fast"].shift(1) >= dataframe["ema_slow"].shift(1))
-        dataframe.loc[cross_down, "exit_long"] = 1
+        dataframe.loc[dataframe["close"] < dataframe["exit_low"], "exit_long"] = 1
+        dataframe.loc[dataframe["close"] > dataframe["exit_high"], "exit_short"] = 1
         return dataframe
+
+    def custom_stoploss(self, pair: str, trade: Trade, current_time: datetime, current_rate: float,
+                        current_profit: float, after_fill: bool, **kwargs) -> float | None:
+        df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+        if df is None or df.empty:
+            return None
+        atr = df["atr"].iat[-1]
+        if not atr or atr != atr:          # missing or NaN
+            return None
+        if trade.is_short:
+            best = trade.min_rate or trade.open_rate
+            stop = min(trade.open_rate + self.ATR_STOP * atr, best + self.ATR_TRAIL * atr)
+        else:
+            best = trade.max_rate or trade.open_rate
+            stop = max(trade.open_rate - self.ATR_STOP * atr, best - self.ATR_TRAIL * atr)
+        return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short,
+                                      leverage=trade.leverage)
 
     # ---------- safety: do not remove ----------
     def leverage(self, pair, current_time, current_rate, proposed_leverage, max_leverage,
@@ -99,7 +155,7 @@ class TradelineStrategy(IStrategy):
 
     def bot_loop_start(self, current_time: datetime, **kwargs) -> None:
         """Price guard: lock all new entries after a sudden move in BTC or any traded pair."""
-        if self.dp is None:
+        if not self._live():
             return
         pairs = set(self.dp.current_whitelist()) | {"BTC/USDT:USDT"}
         for pair in pairs:
@@ -123,6 +179,8 @@ class TradelineStrategy(IStrategy):
 
     def confirm_trade_entry(self, pair, order_type, amount, rate, time_in_force,
                             current_time, entry_tag, side, **kwargs) -> bool:
+        if not self._live():
+            return True                       # backtest: no live database, kill switch or news
         if self._guard_until and current_time < self._guard_until:
             logger.info(f"entry blocked on {pair}: price guard until {self._guard_until}")
             return False
@@ -143,7 +201,7 @@ class TradelineStrategy(IStrategy):
         return True
 
     def custom_exit(self, pair, trade, current_time, current_rate, current_profit, **kwargs):
-        if not self.EXIT_BEFORE_EVENTS:
+        if not self.EXIT_BEFORE_EVENTS or not self._live():
             return None
         try:
             with psycopg.connect(os.environ["PG_GUARD_DSN"], connect_timeout=2) as conn:
