@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Nightly backup: dumps the three databases, adds config and secrets, sends it all encrypted to the Storage Box.
+#   bin/backup            run a backup
+#   bin/backup --init     create the restic repository (used by backup-init)
+#   bin/backup --list     list snapshots
+source "$(dirname "$0")/_lib.sh"
+export RESTIC_PASSWORD
+export RESTIC_REPOSITORY="sftp:${STORAGEBOX_USER}@${STORAGEBOX_HOST}:tradeline-restic"
+SFTP=(-o "sftp.command=ssh -p ${STORAGEBOX_PORT:-23} -i $HOME/.ssh/storagebox ${STORAGEBOX_USER}@${STORAGEBOX_HOST} -s sftp")
+[ -n "${RESTIC_PASSWORD:-}" ] || { echo "RESTIC_PASSWORD is empty; run bin/gen-secrets" >&2; exit 1; }
+ping_hc() { [ -n "${HC_BACKUP_URL:-}" ] && curl -fsS -m 10 --retry 3 "$HC_BACKUP_URL$1" >/dev/null || true; }
+
+case "${1:-}" in
+  --init) restic "${SFTP[@]}" init; exit ;;
+  --list) restic "${SFTP[@]}" snapshots; exit ;;
+esac
+
+trap 'ping_hc /fail' ERR
+ping_hc /start
+OUT="$ROOT/backup/tmp"
+mkdir -p "$OUT" && chmod 700 "$ROOT/backup"
+rm -f "$OUT"/*.dump
+for db in freqtrade trading n8n; do
+  docker compose exec -T postgres pg_dump -U postgres -Fc "$db" > "$OUT/$db.dump"
+done
+restic "${SFTP[@]}" backup --tag nightly "$OUT" .env freqtrade/user_data/secrets.json freqtrade/user_data/config.json \
+  freqtrade/user_data/strategies news/sources.yaml
+restic "${SFTP[@]}" forget --prune --keep-daily 14 --keep-weekly 8 --keep-monthly 6
+rm -f "$OUT"/*.dump
+ping_hc ""
+echo "Backup done."

@@ -1,0 +1,4 @@
+anthropic>=2.18,<3
+pydantic>=2.10,<3
+psycopg[binary]>=3.2,<4
+requests>=2.32,<3

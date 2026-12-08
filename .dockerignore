@@ -1,0 +1,7 @@
+.env
+.git
+**/secrets.json
+**/__pycache__
+freqtrade/user_data/logs
+freqtrade/user_data/data
+backup

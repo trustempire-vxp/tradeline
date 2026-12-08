@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Shows news source health, recent volume, upcoming blackouts, active AI vetoes and the latest analyst runs.
+source "$(dirname "$0")/_lib.sh"
+psql_trading \
+  -c "select s.source, s.last_ok_at, s.fail_count, left(s.last_error, 60) as last_error,
+             (select count(*) from news.items i where i.source = s.source and i.fetched_at > now() - interval '24 hours') as items_24h
+      from news.source_status s order by s.source" \
+  -c "select label, starts_at, ends_at from news.blackouts where ends_at > now() order by starts_at limit 15" \
+  -c "select pair, expires_at, reason from analyst.vetoes where expires_at > now() order by expires_at" \
+  -c "select title, urgency, impact, array_to_string(sources, ',') as sources, first_seen_at from news.stories
+      where merged_into is null and first_seen_at > now() - interval '24 hours' order by urgency desc limit 10" \
+  -c "select kind, started_at, status, input_tokens, output_tokens from analyst.runs order by id desc limit 5"

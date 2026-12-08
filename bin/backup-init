@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# One-time: creates an SSH key for the Storage Box, installs it there, and initialises the encrypted restic repository.
+source "$(dirname "$0")/_lib.sh"
+command -v restic >/dev/null || sudo apt-get install -y restic
+KEY="$HOME/.ssh/storagebox"
+if [ ! -f "$KEY" ]; then
+  ssh-keygen -t ed25519 -N "" -f "$KEY" -C "tradeline-backup"
+  echo "Installing the key on the Storage Box. Enter the sub-account password once when asked."
+  ssh -p "${STORAGEBOX_PORT:-23}" "$STORAGEBOX_USER@$STORAGEBOX_HOST" install-ssh-key < "$KEY.pub"
+fi
+ssh-keygen -F "[$STORAGEBOX_HOST]:${STORAGEBOX_PORT:-23}" >/dev/null || \
+  ssh-keyscan -p "${STORAGEBOX_PORT:-23}" "$STORAGEBOX_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null
+"$ROOT/bin/backup" --init

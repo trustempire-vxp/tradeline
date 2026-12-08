@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Installs the nightly backup (03:00 UTC) in this user's crontab. Safe to run again.
+# (News older than 90 days is cleaned up by the news service itself.)
+source "$(dirname "$0")/_lib.sh"
+mkdir -p "$ROOT/backup"
+LINE="0 3 * * * $ROOT/bin/backup >> $ROOT/backup/backup.log 2>&1"
+( crontab -l 2>/dev/null | grep -v "bin/backup" ; echo "$LINE" ) | crontab -
+crontab -l | grep bin/backup

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Kill switch control. The watchdog trips and clears rules automatically; this is the manual side.
+#   bin/killswitch status          show state, active trips and recent history
+#   bin/killswitch on [reason]     block new entries until you run "off"
+#   bin/killswitch off             remove your manual trip (automatic trips stay until they clear)
+#   bin/killswitch reset           clear the max-drawdown trip and restart peak tracking from current equity
+source "$(dirname "$0")/_lib.sh"
+case "${1:-status}" in
+  status)
+    psql_trading -c "select kill_switch, reason, updated_at, watchdog_seen_at, round(peak_equity,2) as peak_equity, capital_usdt from control.bot_state" \
+                 -c "select rule, reason, tripped_at, clears_at from control.trips order by tripped_at" \
+                 -c "select ts, action, rule, reason from control.kill_switch_log order by ts desc limit 10" ;;
+  on)
+    reason="${2:-manual stop}"
+    psql_trading -v reason="$reason" <<'SQL'
+insert into control.trips (rule, reason, clears_at) values ('manual', :'reason', null)
+  on conflict (rule) do update set reason = excluded.reason;
+insert into control.kill_switch_log (action, rule, reason) values ('trip', 'manual', :'reason');
+SQL
+    echo "Manual trip added. The watchdog turns the kill switch on within 30 seconds." ;;
+  off)
+    psql_trading -c "with d as (delete from control.trips where rule = 'manual' returning rule)
+                     insert into control.kill_switch_log (action, rule, reason) select 'clear', rule, 'manual off' from d"
+    echo "Manual trip removed. Other active trips (if any) still block entries: bin/killswitch status" ;;
+  reset)
+    read -r -p "Clear the max-drawdown trip and restart peak tracking? Type yes: " ok
+    [ "$ok" = yes ] || { echo "Cancelled."; exit 1; }
+    psql_trading <<'SQL'
+update control.bot_state set peak_equity = null where id = 1;
+with d as (delete from control.trips where rule = 'max_drawdown' returning rule)
+insert into control.kill_switch_log (action, rule, reason) select 'clear', rule, 'manual reset' from d;
+SQL
+    echo "Reset done." ;;
+  *) sed -n '2,7p' "$0"; exit 1 ;;
+esac

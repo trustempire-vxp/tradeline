@@ -1,0 +1,77 @@
+# News sources polled by the news collector.
+# type: rss | finnhub | cryptopanic | gdelt | bybit | calendar
+# weight: source trust, 0.5 (aggregator) to 1.5 (official). interval: seconds between polls.
+# Feed URLs change from time to time: ./bin/news-status shows any source that keeps failing.
+
+sources:
+  # ---------- economy ----------
+  - { name: fed_press,     type: rss,     category: economy,     weight: 1.5, interval: 60,
+      url: "https://www.federalreserve.gov/feeds/press_all.xml" }
+  - { name: finnhub_general, type: finnhub, category: economy,   weight: 1.0, interval: 120, finnhub_category: general }
+
+  # ---------- US politics ----------
+  - { name: politico,      type: rss,     category: us_politics, weight: 1.0, interval: 120,
+      url: "https://rss.politico.com/politics-news.xml" }
+  - { name: thehill,       type: rss,     category: us_politics, weight: 1.0, interval: 120,
+      url: "https://thehill.com/homenews/feed/" }
+  - { name: npr_politics,  type: rss,     category: us_politics, weight: 1.0, interval: 120,
+      url: "https://feeds.npr.org/1014/rss.xml" }
+  - { name: whitehouse,    type: rss,     category: us_politics, weight: 1.5, interval: 120,
+      url: "https://www.whitehouse.gov/news/feed/" }
+
+  # ---------- geopolitics ----------
+  - { name: bbc_world,     type: rss,     category: geopolitics, weight: 1.0, interval: 120,
+      url: "https://feeds.bbci.co.uk/news/world/rss.xml" }
+  - { name: aljazeera,     type: rss,     category: geopolitics, weight: 1.0, interval: 120,
+      url: "https://www.aljazeera.com/xml/rss/all.xml" }
+  - { name: gdelt,         type: gdelt,   category: geopolitics, weight: 0.8, interval: 300,
+      query: '(sanctions OR missile OR invasion OR airstrike OR "military strike" OR blockade OR "Strait of Hormuz" OR Taiwan OR tariff) sourcelang:english' }
+
+  # ---------- crypto ----------
+  - { name: cryptopanic,   type: cryptopanic, category: crypto,  weight: 0.8, interval: 120,
+      # Check the exact endpoint on your CryptoPanic API page; v2 developer endpoint shown here.
+      url: "https://cryptopanic.com/api/developer/v2/posts/", filter: important }
+  - { name: finnhub_crypto, type: finnhub, category: crypto,     weight: 0.8, interval: 120, finnhub_category: crypto }
+  - { name: coindesk,      type: rss,     category: crypto,      weight: 1.0, interval: 90,
+      url: "https://www.coindesk.com/arc/outboundfeeds/rss/" }
+  - { name: theblock,      type: rss,     category: crypto,      weight: 1.0, interval: 90,
+      url: "https://www.theblock.co/rss.xml" }
+  - { name: cointelegraph, type: rss,     category: crypto,      weight: 0.8, interval: 90,
+      url: "https://cointelegraph.com/rss" }
+  - { name: decrypt,       type: rss,     category: crypto,      weight: 0.8, interval: 120,
+      url: "https://decrypt.co/feed" }
+  - { name: bybit_announcements, type: bybit, category: crypto,  weight: 1.5, interval: 300 }
+
+  # ---------- economic calendar ----------
+  - { name: financecalendar, type: calendar, category: economy,  weight: 1.5, interval: 3600,
+      url: "https://www.financecalendar.com/wp-json/fc/v1/calendar", currency: USD }
+
+# Keywords for the urgency pre-score (case-insensitive, whole words or phrases)
+keywords:
+  high: [rate decision, rate cut, rate hike, emergency, tariff, tariffs, sanctions, strike, invasion, war,
+         default, shutdown, SEC, ETF, hack, hacked, exploit, depeg, delist, delisting, withdrawals halted,
+         insolvency, bankrupt, bankruptcy, executive order, nuclear, ceasefire, Powell, FOMC]
+  medium: [inflation, CPI, jobs, payrolls, unemployment, Treasury, yields, election, regulation, stablecoin,
+           GDP, recession, Fed, Congress, Senate, China, Russia, Iran, oil]
+  assets: [bitcoin, BTC, ether, ethereum, ETH, crypto, dollar, USD, stablecoin, Tether, USDT, Bybit]
+
+# Blackout windows (minutes before / after release) by event title pattern. First match wins.
+blackouts:
+  - { pattern: "FOMC|Fed Interest Rate Decision|Federal Funds Rate", before: 60, after: 90 }
+  - { pattern: "CPI|Consumer Price Index|Nonfarm|Non-Farm|Employment Situation", before: 30, after: 45 }
+  - { pattern: "PCE|GDP|Retail Sales|PPI|Producer Price", before: 15, after: 30 }
+  - { pattern: "Powell|Fed Chair|Testimony", before: 15, after: 60 }
+  - { pattern: ".*", before: 15, after: 30, impact: high }   # any other high-impact US event
+
+# Official FOMC statement times (14:00 New York time), added even if the paid calendar misses them.
+# Source: federalreserve.gov FOMC calendar (2027 dates are tentative until confirmed).
+manual_events:
+  - { title: "FOMC rate decision", local_time: "2026-12-09 14:00", tz: America/New_York, impact: high }
+  - { title: "FOMC rate decision", local_time: "2027-01-27 14:00", tz: America/New_York, impact: high }
+  - { title: "FOMC rate decision", local_time: "2027-03-17 14:00", tz: America/New_York, impact: high }
+  - { title: "FOMC rate decision", local_time: "2027-04-28 14:00", tz: America/New_York, impact: high }
+  - { title: "FOMC rate decision", local_time: "2027-06-09 14:00", tz: America/New_York, impact: high }
+  - { title: "FOMC rate decision", local_time: "2027-07-28 14:00", tz: America/New_York, impact: high }
+  - { title: "FOMC rate decision", local_time: "2027-09-15 14:00", tz: America/New_York, impact: high }
+  - { title: "FOMC rate decision", local_time: "2027-10-27 14:00", tz: America/New_York, impact: high }
+  - { title: "FOMC rate decision", local_time: "2027-11-17 14:00", tz: America/New_York, impact: high }
