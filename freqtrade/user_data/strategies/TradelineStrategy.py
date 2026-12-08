@@ -9,12 +9,15 @@ Two styles, longs and shorts, all on 15m candles with 1h/4h/1d context:
 
   swing_long / swing_short   (a few per week, held hours to days)
       4h trend aligned, 1h close breaks the prior 48h high/low on high volume, ADX > 20.
-      Exit: 4h close back through the 4h EMA50, or a 3x 1h-ATR trailing stop.
+      Stop 2.5x 1h-ATR; once 2 ATR in profit it trails at 3 ATR.
+      Exit: 4h close back through the 4h EMA50, or the stop.
 
   day_long / day_short       (several per day, held minutes to hours)
       1h trend aligned, the coin is "hot" (24h volume >= 1.5x its 14-day average),
       15m RSI turns back up from a pullback (or down from a bounce for shorts).
-      Exit: +2x 15m-ATR target, 2x 15m-ATR trailing stop, or 6 hours max.
+      Exit: +2.5x 15m-ATR target, fixed 1.5x 15m-ATR stop, or 6 hours max.
+
+Position size: each trade risks ~1% of the account at its initial stop (custom_stake_amount).
 
 Market regime from BTC (daily): SMA30 > SMA90 = bull, otherwise bear.
   Longs only in bull, shorts only in bear (both styles). Day trades also need
@@ -82,8 +85,12 @@ class TradelineStrategy(IStrategy):
     exit_profit_only = False
 
     # --- strategy settings (starting values, tune with backtests) ---
-    SWING_ATR_MULT = 3.0              # trailing stop distance, in 1h ATRs
-    DAY_ATR_MULT = 2.0                # trailing stop and target, in 15m ATRs
+    SWING_STOP_ATR = 2.5              # initial stop, in 1h ATRs at entry
+    SWING_TRAIL_AFTER_ATR = 2.0       # start trailing once price moved this far in our favour
+    SWING_ATR_MULT = 3.0              # trailing distance, in 1h ATRs at entry
+    DAY_STOP_ATR = 1.5                # fixed stop, in 15m ATRs at entry
+    DAY_ATR_MULT = 2.5                # take-profit target, in 15m ATRs at entry
+    RISK_PER_TRADE = 0.01             # lose ~1% of the account when an initial stop is hit
     DAY_MAX_HOURS = 6
     HOT_RVOL = 1.5                    # 24h volume vs 14-day average for "hot"
     BREAKOUT_VOL = 1.5                # breakout 1h volume vs 24h average
@@ -225,21 +232,55 @@ class TradelineStrategy(IStrategy):
             return None
         return df.iloc[-1]
 
+    def _entry_atr(self, trade) -> float | None:
+        """ATR in price units, frozen at the first check after entry (15m ATR for day, 1h for swing)."""
+        atr = trade.get_custom_data("entry_atr")
+        if atr:
+            return atr
+        row = self._last_row(trade.pair)
+        if row is None:
+            return None
+        atr = row["atr"] if (trade.enter_tag or "").startswith("day") else row["atr_1h"]
+        if not atr or atr != atr:
+            return None
+        trade.set_custom_data("entry_atr", float(atr))
+        return float(atr)
+
     def custom_stoploss(self, pair, trade, current_time, current_rate, current_profit,
                         after_fill, **kwargs) -> float | None:
-        row = self._last_row(pair)
-        if row is None:
+        atr = self._entry_atr(trade)
+        if atr is None:
             return None                                      # keep the current stop
+        sign = -1 if trade.is_short else 1
         if (trade.enter_tag or "").startswith("day"):
-            dist = self.DAY_ATR_MULT * row["atr"]
+            stop = trade.open_rate - sign * self.DAY_STOP_ATR * atr          # fixed, no trailing
         else:
-            dist = self.SWING_ATR_MULT * row["atr_1h"]
-        if not dist or dist != dist:                         # 0 or NaN
-            return None
-        stop = current_rate + dist if trade.is_short else current_rate - dist
-        # Freqtrade only ever moves the stop in the trade's favour, so this trails.
+            best = trade.min_rate if trade.is_short else trade.max_rate
+            moved = sign * ((best or trade.open_rate) - trade.open_rate)
+            if moved >= self.SWING_TRAIL_AFTER_ATR * atr:
+                stop = current_rate - sign * self.SWING_ATR_MULT * atr      # trail once in profit
+            else:
+                stop = trade.open_rate - sign * self.SWING_STOP_ATR * atr   # fixed initial stop
+        # Freqtrade never loosens a stop, so the trail only ratchets in the trade's favour.
         return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short,
                                       leverage=trade.leverage)
+
+    def custom_stake_amount(self, pair, current_time, current_rate, proposed_stake, min_stake,
+                            max_stake, leverage, entry_tag, side, **kwargs) -> float:
+        """Size every trade so hitting its initial stop loses about RISK_PER_TRADE of the account.
+        Volatile coins get small positions, calm ones bigger (never above max_stake)."""
+        row = self._last_row(pair)
+        if row is None:
+            return proposed_stake
+        if (entry_tag or "").startswith("day"):
+            dist = self.DAY_STOP_ATR * row["atr"]
+        else:
+            dist = self.SWING_STOP_ATR * row["atr_1h"]
+        if not dist or dist != dist or not current_rate:
+            return proposed_stake
+        equity = self.wallets.get_total_stake_amount() if self.wallets else proposed_stake
+        stake = equity * self.RISK_PER_TRADE / (dist / current_rate) / leverage
+        return max(min(stake, max_stake), min_stake or 0)
 
     # ---------- safety: do not remove ----------
     def leverage(self, pair, current_time, current_rate, proposed_leverage, max_leverage,
@@ -305,11 +346,9 @@ class TradelineStrategy(IStrategy):
         if (trade.enter_tag or "").startswith("day"):
             if current_time - trade.open_date_utc >= timedelta(hours=self.DAY_MAX_HOURS):
                 return "day_time_limit"
-            row = self._last_row(pair)
-            if row is not None and row["atr"] == row["atr"]:
-                target = self.DAY_ATR_MULT * row["atr"] / trade.open_rate
-                if current_profit >= target:
-                    return "day_target"
+            atr = self._entry_atr(trade)
+            if atr and current_profit >= self.DAY_ATR_MULT * atr / trade.open_rate:
+                return "day_target"
         return None
 
     def _event_soon(self) -> bool:
