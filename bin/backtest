@@ -28,8 +28,13 @@ START=$(d "2 years ago")
 DATA_START=$(d "2 years ago - 140 days")   # warm-up: 800 candles of 4h
 BTC_D_START=$(d "2 years ago - 840 days")  # warm-up: 800 candles of BTC 1d
 
+# Backtests and pairlist tests run in dry-run mode, which Freqtrade refuses to combine with Bybit
+# demo trading, so switch demo_trading off for these one-off runs only (the bot itself is unaffected).
+echo '{"exchange": {"demo_trading": false}}' > "$OUT/nodemo.json"
+NODEMO="--config user_data/backtest_results/nodemo.json"
+
 echo "== 1/5 Current pair list (top ~100 by volume, after filters)"
-ft test-pairlist --config user_data/config.json --config user_data/secrets.json --print-json \
+ft test-pairlist --config user_data/config.json --config user_data/secrets.json $NODEMO --print-json \
   | grep -E '^\[' | tail -1 > "$OUT/pairs.json"
 python3 - "$OUT/pairs.json" <<'PY'
 import json, sys
@@ -38,7 +43,7 @@ if "BTC/USDT:USDT" not in pairs:
     pairs.append("BTC/USDT:USDT")
 json.dump(pairs, open(sys.argv[1], "w"))
 cfg = {"pairlists": [{"method": "StaticPairList"}],
-       "exchange": {"pair_whitelist": pairs},
+       "exchange": {"pair_whitelist": pairs, "demo_trading": False},
        "telegram": {"enabled": False}, "api_server": {"enabled": False}}
 json.dump(cfg, open(sys.argv[1].replace("pairs.json", "backtest-config.json"), "w"), indent=1)
 print(f"{len(pairs)} pairs")
