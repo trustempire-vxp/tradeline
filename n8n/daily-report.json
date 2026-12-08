@@ -1,0 +1,153 @@
+{
+  "name": "Tradeline daily report",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 21
+            }
+          ]
+        }
+      },
+      "name": "Every day 21:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "id": "a1"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select\n  count(*) filter (where not is_open and close_date >= date_trunc('day', now() at time zone 'utc')) as closed_today,\n  coalesce(sum(close_profit_abs) filter (where not is_open and close_date >= date_trunc('day', now() at time zone 'utc')), 0) as pnl_today,\n  count(*) filter (where not is_open and close_profit_abs > 0 and close_date >= date_trunc('day', now() at time zone 'utc')) as wins_today,\n  count(*) filter (where is_open) as open_now,\n  coalesce(sum(close_profit_abs) filter (where not is_open), 0) as pnl_all_time\nfrom trades;",
+        "options": {}
+      },
+      "name": "Trades today",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        0
+      ],
+      "id": "a2",
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": "tradeline-reporter-freqtrade"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select\n  (select kill_switch from control.bot_state) as kill_switch,\n  (select reason from control.bot_state) as kill_reason,\n  (select round(peak_equity, 2) from control.bot_state) as peak_equity,\n  (select count(*) from control.kill_switch_log where action = 'trip' and ts > now() - interval '24 hours') as trips_24h,\n  (select count(*) from analyst.vetoes where created_at > now() - interval '24 hours') as vetoes_24h,\n  (select string_agg(pair || ': ' || reason, E'\\n') from analyst.vetoes where created_at > now() - interval '24 hours') as veto_list,\n  (select count(*) from news.items where fetched_at > now() - interval '24 hours') as news_items_24h,\n  (select string_agg(source, ', ') from news.source_status where last_ok_at < now() - interval '1 hour' or last_ok_at is null) as stale_sources,\n  (select string_agg(label || ' ' || to_char(starts_at, 'Dy HH24:MI'), E'\\n' order by starts_at)\n     from news.blackouts where starts_at between now() and now() + interval '24 hours') as blackouts_next_24h,\n  (select coalesce(sum(input_tokens), 0) || ' in / ' || coalesce(sum(output_tokens), 0) || ' out'\n     from analyst.runs where started_at > now() - interval '24 hours') as ai_tokens_24h;",
+        "options": {}
+      },
+      "name": "Safety and news",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        440,
+        0
+      ],
+      "id": "a3",
+      "executeOnce": true,
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": "tradeline-reporter-trading"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const t = $('Trades today').first().json;      // rename to match your node names\nconst s = $input.first().json;\nconst lines = [\n  `Tradeline daily report`,\n  `Closed today: ${t.closed_today} (${t.wins_today} wins), P&L ${Number(t.pnl_today).toFixed(2)} USDT`,\n  `Open now: ${t.open_now}. All-time P&L ${Number(t.pnl_all_time).toFixed(2)} USDT`,\n  `Kill switch: ${s.kill_switch ? 'ON (' + s.kill_reason + ')' : 'off'}. Trips in 24h: ${s.trips_24h}`,\n  `AI vetoes in 24h: ${s.vetoes_24h}` + (s.veto_list ? `\\n${s.veto_list}` : ''),\n  `News items in 24h: ${s.news_items_24h}` + (s.stale_sources ? `. Stale sources: ${s.stale_sources}` : ''),\n  `Blackouts next 24h:` + (s.blackouts_next_24h ? `\\n${s.blackouts_next_24h}` : ' none'),\n  `AI tokens 24h: ${s.ai_tokens_24h}`,\n];\nreturn [{ json: { text: lines.join('\\n') } }];"
+      },
+      "name": "Format message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "id": "a4"
+    },
+    {
+      "parameters": {
+        "chatId": "PASTE_CHAT_ID",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "name": "Send to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        0
+      ],
+      "id": "a5",
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "tradeline-telegram"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every day 21:00 UTC": {
+      "main": [
+        [
+          {
+            "node": "Trades today",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Trades today": {
+      "main": [
+        [
+          {
+            "node": "Safety and news",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety and news": {
+      "main": [
+        [
+          {
+            "node": "Format message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format message": {
+      "main": [
+        [
+          {
+            "node": "Send to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC"
+  }
+}

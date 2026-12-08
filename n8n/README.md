@@ -3,8 +3,9 @@
 n8n never trades and never changes anything. It reads the databases with the read-only `reporter`
 role and sends summaries to Telegram. If n8n is down, trading and all safety checks carry on.
 
-The workflows are short, so you build them in the editor (about 10 minutes each) rather than importing
-JSON that may not match your n8n version.
+The daily report is ready to import: open `daily-report.json`, copy all of it, and paste it onto an empty
+workflow canvas (Ctrl/Cmd+V). Then pick the credentials in each node and set the Telegram chat id.
+The weekly report below you build by hand the same way.
 
 ## 1. Credentials (Settings > Credentials)
 
