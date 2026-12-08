@@ -6,11 +6,12 @@ switch, a multi-source news collector, a veto-only AI analyst (Claude), and n8n 
 - Architecture: https://claude.ai/artifact/VgmShZAP51nHhJgMKmRSZR
 - Build checklist (follow this): https://claude.ai/artifact/FM81KuHDQwGFQ37JxFw9sz
 
-> **Strategy** (`freqtrade/user_data/strategies/TradelineStrategy.py`): trend-following on the top ~100
-> Bybit USDT perps by 24h volume (hot coins enter the list on their own). Swing breakouts (4h trend +
-> 1h 48h-high/low break on volume) and intraday pullbacks on hot coins (24h volume >= 1.5x normal).
-> Longs only when BTC's daily SMA30 > SMA90, shorts only when it is below. 1x leverage, ATR trailing
-> stop held on Bybit. Backtest it (below) and keep it in dry run before real money.
+> **Strategy** (`freqtrade/user_data/strategies/TradelineStrategy.py`): momentum rotation on the top ~100
+> Bybit USDT perps by 24h volume. Once a day (00:00 UTC) it ranks every coin by its 7- and 30-day return
+> against BTC. When BTC's daily SMA30 > SMA90 it holds the 5 strongest coins long; otherwise it shorts the
+> 5 weakest. A position closes when the coin drops out of the top 15, the regime flips, or its stop hits
+> (2.5x daily ATR, trailing after 3 ATR profit). Each trade risks ~1% of the account. 4h candles, 1x leverage.
+> Backtest it (below) and keep it on demo before real money.
 > Keep `confirm_trade_entry`, `bot_loop_start` and `custom_exit`'s event exit: they are the safety checks.
 
 ## What runs
@@ -62,14 +63,14 @@ docker compose exec postgres psql -U postgres -d trading -c "update control.bot_
 ## Backtesting
 
 ```bash
-bin/backtest                # today's top-100 list, 2 years of Bybit 15m/1h/4h data, 4 half-year backtests,
-                            # then a lookahead-bias check (first run downloads data: 30+ min)
+bin/backtest                # today's top-100 list, 2 years of Bybit 4h data, 4 half-year backtests,
+                            # then a lookahead check (first run downloads data: 10+ min)
 bin/backtest --no-download  # rerun on the data you already have
 ```
 
 Runs in separate containers; the live bot keeps running. The summary lands in
 `freqtrade/user_data/backtest_results/summary-*.txt`. Look at total profit, max drawdown, number of
-trades, win rate, the monthly breakdown and the per-tag table (swing vs day, long vs short).
+trades, win rate, the monthly breakdown and the per-tag table (mom_long vs mom_short).
 Results include Bybit fees and funding but not slippage, and use today's top-100 list (coins that
 died are missing), so treat them as optimistic. After changing the strategy: `docker compose restart freqtrade`.
 

@@ -1,44 +1,32 @@
 """
-TradelineStrategy: trend-following on a dynamic universe of ~100 Bybit USDT perpetuals.
+TradelineStrategy: momentum rotation on the top ~100 Bybit USDT perps (dynamic pairlist).
 
-Universe (config.json pairlists): the top ~100 perps by 24h USDT volume, after age,
-price, spread and "dead coin" filters. Ranking by volume rather than market cap means
-coins that are suddenly "hot" (volume spike) enter the list by themselves.
+Idea: coins that have been strongest against BTC over the last weeks tend to keep leading for a
+while (cross-sectional momentum). Once a day the strategy ranks every coin in the whitelist and:
+  - BTC bull regime (daily SMA30 > SMA90): holds LONG the top TOP_N coins by momentum score,
+    if the coin is also above its own ~25-day EMA. A long is closed when it falls out of the
+    top EXIT_RANK (hysteresis keeps turnover low) or the regime turns bear.
+  - BTC bear regime: SHORTS the weakest TOP_N coins, mirror rules.
+  Score = average of the 7-day and 30-day return minus BTC's return over the same period.
 
-Two styles, longs and shorts, all on 15m candles with 1h/4h/1d context:
+Rebalance check once a day (last 4h candle before 00:00 UTC). Expect a few trades a week,
+held days to weeks. Each position risks ~1% of the account at its stop (2.5x daily ATR);
+the stop trails at 3 ATR once the trade is 3 ATR in profit. Leverage 1x, stop held on Bybit.
 
-  swing_long / swing_short   (a few per week, held hours to days)
-      4h trend aligned, 1h close breaks the prior 48h high/low on high volume, ADX > 20.
-      Stop 2.5x 1h-ATR; once 2 ATR in profit it trails at 3 ATR.
-      Exit: 4h close back through the 4h EMA50, or the stop.
-
-  day_long / day_short       (several per day, held minutes to hours)
-      1h trend aligned, the coin is "hot" (24h volume >= 1.5x its 14-day average),
-      15m RSI turns back up from a pullback (or down from a bounce for shorts).
-      Exit: +2.5x 15m-ATR target, fixed 1.5x 15m-ATR stop, or 6 hours max.
-
-Position size: each trade risks ~1% of the account at its initial stop (custom_stake_amount).
-
-Market regime from BTC (daily): SMA30 > SMA90 = bull, otherwise bear.
-  Longs only in bull, shorts only in bear (both styles). Day trades also need
-  BTC's 1h close on the right side of its 1h EMA50.
-
-Every entry still has to pass confirm_trade_entry (kill switch, watchdog, AI veto,
-news blackout, price guard) and fails closed. Leverage stays 1x, stop sits on Bybit.
-
-Safety parts are unchanged from the placeholder:
-  - confirm_trade_entry(): kill switch, watchdog liveness, AI vetoes, event blackouts (fails closed)
+Safety parts are unchanged:
+  - confirm_trade_entry(): kill switch, watchdog liveness, AI vetoes, event blackouts (fails closed),
+    real-money guard (live without demo_trading is blocked unless TRADELINE_ALLOW_REAL_MONEY=yes)
   - bot_loop_start(): price guard for sudden moves
-  - protections: CooldownPeriod, StoplossGuard, MaxDrawdown
+  - protections: CooldownPeriod, StoplossGuard, MaxDrawdown (same durations as before, in minutes)
   - leverage(): fixed low leverage
   - stop-loss held on Bybit (config: order_types.stoploss_on_exchange = true)
-  - real-money guard: with dry_run false, entries are blocked unless exchange.demo_trading is true
-    or TRADELINE_ALLOW_REAL_MONEY=yes is set in the container's environment
 """
 import logging
+import math
 import os
 from datetime import datetime, timedelta, timezone
 
+import pandas as pd
 import psycopg
 import talib.abstract as ta
 from pandas import DataFrame
@@ -69,32 +57,32 @@ EXIT_EVENT_SQL = """
 """
 
 
+
 class TradelineStrategy(IStrategy):
     INTERFACE_VERSION = 3
 
-    timeframe = "15m"
-    can_short = True                  # shorts only in BTC bear regime (see populate_entry_trend)
-    startup_candle_count = 800        # per timeframe in backtests; EMA200 on 4h needs this to settle
+    timeframe = "4h"
+    can_short = True
+    startup_candle_count = 300        # 4h: 50 days (30-day score + EMA150 warm-up); BTC 1d: 300 days
     process_only_new_candles = True
 
-    minimal_roi = {"0": 10}           # no ROI table: exits come from signals, targets and stops
-    stoploss = -0.10                  # hard cap, placed on Bybit; tightened by custom_stoploss
+    minimal_roi = {"0": 10}           # no ROI table: exits come from the ranking and the stop
+    stoploss = -0.20                  # hard cap, placed on Bybit; tightened by custom_stoploss
     use_custom_stoploss = True
     trailing_stop = False
     use_exit_signal = True
     exit_profit_only = False
 
-    # --- strategy settings (starting values, tune with backtests) ---
-    SWING_STOP_ATR = 2.5              # initial stop, in 1h ATRs at entry
-    SWING_TRAIL_AFTER_ATR = 2.0       # start trailing once price moved this far in our favour
-    SWING_ATR_MULT = 3.0              # trailing distance, in 1h ATRs at entry
-    DAY_STOP_ATR = 1.5                # fixed stop, in 15m ATRs at entry
-    DAY_ATR_MULT = 2.5                # take-profit target, in 15m ATRs at entry
-    RISK_PER_TRADE = 0.01             # lose ~1% of the account when an initial stop is hit
-    DAY_MAX_HOURS = 6
-    HOT_RVOL = 1.5                    # 24h volume vs 14-day average for "hot"
-    BREAKOUT_VOL = 1.5                # breakout 1h volume vs 24h average
-    MIN_ADX = 20
+    # --- strategy settings (chosen up front, not fitted) ---
+    TOP_N = 5                         # enter: rank 1..TOP_N
+    EXIT_RANK = 15                    # exit: rank worse than this
+    MIN_COINS = 20                    # need at least this many ranked coins to trade
+    LOOKBACK_SHORT = 7 * 6            # 7 days in 4h candles
+    LOOKBACK_LONG = 30 * 6            # 30 days
+    STOP_ATR = 2.5                    # initial stop, in daily ATRs at entry
+    TRAIL_AFTER_ATR = 3.0             # trail once this far in profit
+    TRAIL_ATR = 3.0                   # trailing distance
+    RISK_PER_TRADE = 0.01             # ~1% of the account lost at the initial stop
 
     # --- safety settings (starting values, tune in dry run) ---
     LEVERAGE = 1.0
@@ -103,129 +91,115 @@ class TradelineStrategy(IStrategy):
     EXIT_BEFORE_EVENTS = False        # close trades before FOMC/CPI/NFP blackouts
 
     _guard_until: datetime | None = None
+    _rank_cache: tuple | None = None  # (key, DataFrame of ranks)
 
     def _simulating(self) -> bool:
-        """True outside dry-run/live (backtest, hyperopt, lookahead/recursive analysis): there is no guard database or live 1m feed there.
-        Never true in dry-run or live, so the guards below always run when trading."""
+        """True outside dry-run/live (backtest, hyperopt, lookahead/recursive analysis): there is no
+        guard database or live 1m feed there. Never true in dry-run or live."""
         return self.dp is not None and self.dp.runmode not in (RunMode.LIVE, RunMode.DRY_RUN)
 
     @property
     def protections(self):
+        # Same durations as the original 15m settings, written in minutes so the 4h timeframe
+        # doesn't stretch them: cooldown 30 min; 3 stop-outs in 6h -> pause 6h; 8% drawdown in 24h -> pause 24h.
         return [
-            {"method": "CooldownPeriod", "stop_duration_candles": 2},
-            {"method": "StoplossGuard", "lookback_period_candles": 24,
-             "trade_limit": 3, "stop_duration_candles": 24, "only_per_pair": False},
-            {"method": "MaxDrawdown", "lookback_period_candles": 96, "trade_limit": 5,
-             "stop_duration_candles": 96, "max_allowed_drawdown": 0.08},
+            {"method": "CooldownPeriod", "stop_duration": 30},
+            {"method": "StoplossGuard", "lookback_period": 360,
+             "trade_limit": 3, "stop_duration": 360, "only_per_pair": False},
+            {"method": "MaxDrawdown", "lookback_period": 1440, "trade_limit": 5,
+             "stop_duration": 1440, "max_allowed_drawdown": 0.08},
         ]
 
     def informative_pairs(self):
         pairs = set(self.dp.current_whitelist()) | {BTC}
         out = [] if self._simulating() else [(p, "1m") for p in pairs]   # price guard
-        out += [(p, tf) for p in pairs for tf in ("1h", "4h")]
         out += [(BTC, "1d")]
         return out
 
+    # ---------- cross-sectional ranking ----------
+    def _ranks(self) -> DataFrame | None:
+        """Momentum ranks for every whitelisted pair at every 4h candle (1 = strongest).
+        Uses only data up to each timestamp, so no lookahead. Cached per latest candle."""
+        pairs = sorted(set(self.dp.current_whitelist()) | {BTC})
+        btc = self.dp.get_pair_dataframe(BTC, self.timeframe)
+        if btc is None or btc.empty:
+            return None
+        key = (tuple(pairs), btc["date"].iloc[-1], len(btc))
+        if self._rank_cache and self._rank_cache[0] == key:
+            return self._rank_cache[1]
+        closes = {}
+        for p in pairs:
+            df = self.dp.get_pair_dataframe(p, self.timeframe)
+            if df is not None and not df.empty:
+                closes[p] = df.set_index("date")["close"]
+        panel = pd.DataFrame(closes).sort_index()
+        r_s = panel / panel.shift(self.LOOKBACK_SHORT) - 1
+        r_l = panel / panel.shift(self.LOOKBACK_LONG) - 1
+        score = 0.5 * (r_s.sub(r_s[BTC], axis=0)) + 0.5 * (r_l.sub(r_l[BTC], axis=0))
+        score = score.drop(columns=[BTC])
+        # a coin needs a full 30-day history at that moment to be ranked
+        score = score.where(panel.drop(columns=[BTC]).shift(self.LOOKBACK_LONG).notna())
+        ranks = {"rank_up": score.rank(axis=1, ascending=False),
+                 "rank_dn": score.rank(axis=1, ascending=True),
+                 "score": score}
+        n_ranked = score.notna().sum(axis=1)
+        self._rank_cache = (key, (ranks, n_ranked))
+        return self._rank_cache[1]
+
     # ---------- indicators ----------
-    @staticmethod
-    def _inf_1h(df: DataFrame) -> DataFrame:
-        df["ema50"] = ta.EMA(df, timeperiod=50)
-        df["ema200"] = ta.EMA(df, timeperiod=200)
-        df["adx"] = ta.ADX(df, timeperiod=14)
-        df["atr"] = ta.ATR(df, timeperiod=14)
-        df["hh48"] = df["high"].rolling(48).max().shift(1)   # prior 48h, excludes current candle
-        df["ll48"] = df["low"].rolling(48).min().shift(1)
-        df["vol24"] = df["volume"].rolling(24).mean().shift(1)
-        # "hot": last 24h volume vs the 14-day daily average (well above 1 = attention spike)
-        df["rvol"] = df["volume"].rolling(24).sum() / (df["volume"].rolling(24 * 14).sum() / 14)
-        return df[["date", "close", "volume", "ema50", "ema200", "adx", "atr",
-                   "hh48", "ll48", "vol24", "rvol"]]
-
-    @staticmethod
-    def _inf_4h(df: DataFrame) -> DataFrame:
-        df["ema50"] = ta.EMA(df, timeperiod=50)
-        df["ema200"] = ta.EMA(df, timeperiod=200)
-        return df[["date", "close", "ema50", "ema200"]]
-
     def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
         pair = metadata["pair"]
+        dataframe["ema150"] = ta.EMA(dataframe, timeperiod=150)          # ~25 days
+        # daily ATR estimated from 4h ranges: 7-day ATR on 4h candles, scaled by sqrt(6)
+        dataframe["atr_d"] = ta.ATR(dataframe, timeperiod=42) * math.sqrt(6)
 
-        h1 = self._inf_1h(self.dp.get_pair_dataframe(pair, "1h").copy())
-        dataframe = merge_informative_pair(dataframe, h1, self.timeframe, "1h", ffill=True)
-        h4 = self._inf_4h(self.dp.get_pair_dataframe(pair, "4h").copy())
-        dataframe = merge_informative_pair(dataframe, h4, self.timeframe, "4h", ffill=True)
-
-        # BTC regime: daily SMA30 vs SMA90, plus 1h trend for day trades
         btc_d = self.dp.get_pair_dataframe(BTC, "1d").copy()
         btc_d["sma30"] = btc_d["close"].rolling(30).mean()
         btc_d["sma90"] = btc_d["close"].rolling(90).mean()
-        btc_d["bull"] = (btc_d["sma30"] > btc_d["sma90"]).astype("float")
-        btc_d.loc[btc_d["sma90"].isna(), "bull"] = float("nan")
-        btc_d = btc_d[["date", "bull"]].rename(columns={"bull": "btc_bull"})
-        dataframe = merge_informative_pair(dataframe, btc_d, self.timeframe, "1d", ffill=True)
+        btc_d["btc_bull"] = (btc_d["sma30"] > btc_d["sma90"]).astype("float")
+        btc_d.loc[btc_d["sma90"].isna(), "btc_bull"] = float("nan")
+        dataframe = merge_informative_pair(dataframe, btc_d[["date", "btc_bull"]],
+                                           self.timeframe, "1d", ffill=True)
 
-        btc_h = self.dp.get_pair_dataframe(BTC, "1h").copy()
-        btc_h["btc_ema50"] = ta.EMA(btc_h, timeperiod=50)
-        btc_h = btc_h[["date", "close", "btc_ema50"]].rename(columns={"close": "btc_close"})
-        dataframe = merge_informative_pair(dataframe, btc_h, self.timeframe, "1h", ffill=True)
-
-        # 15m
-        dataframe["rsi"] = ta.RSI(dataframe, timeperiod=14)
-        dataframe["ema20"] = ta.EMA(dataframe, timeperiod=20)
-        dataframe["atr"] = ta.ATR(dataframe, timeperiod=14)
+        dataframe["rank_up"] = float("nan")
+        dataframe["rank_dn"] = float("nan")
+        dataframe["score"] = float("nan")
+        dataframe["n_ranked"] = 0.0
+        res = self._ranks()
+        if res is not None and pair != BTC:
+            ranks, n_ranked = res
+            idx = dataframe["date"]
+            for col in ("rank_up", "rank_dn", "score"):
+                if pair in ranks[col].columns:
+                    dataframe[col] = ranks[col][pair].reindex(idx).to_numpy()
+            dataframe["n_ranked"] = n_ranked.reindex(idx).fillna(0).to_numpy()
+        # rebalance once a day: the 4h candle opening at 20:00 UTC closes at 00:00
+        dataframe["rebalance"] = (dataframe["date"].dt.hour == 20).astype("int")
         return dataframe
 
     # ---------- signals ----------
     def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
         d = dataframe
+        ok = (d["rebalance"] == 1) & (d["n_ranked"] >= self.MIN_COINS) & (d["volume"] > 0)
         bull = d["btc_bull_1d"] == 1
         bear = d["btc_bull_1d"] == 0
-        live = d["volume"] > 0
-
-        up_4h = (d["close_4h"] > d["ema200_4h"]) & (d["ema50_4h"] > d["ema200_4h"])
-        dn_4h = (d["close_4h"] < d["ema200_4h"]) & (d["ema50_4h"] < d["ema200_4h"])
-        up_1h = (d["close_1h"] > d["ema50_1h"]) & (d["ema50_1h"] > d["ema200_1h"])
-        dn_1h = (d["close_1h"] < d["ema50_1h"]) & (d["ema50_1h"] < d["ema200_1h"])
-        vol_ok_1h = d["volume_1h"] > self.BREAKOUT_VOL * d["vol24_1h"]
-        trending = d["adx_1h"] > self.MIN_ADX
-        hot = d["rvol_1h"] > self.HOT_RVOL
-        btc_up_1h = d["btc_close_1h"] > d["btc_ema50_1h"]
-        btc_dn_1h = d["btc_close_1h"] < d["btc_ema50_1h"]
-
-        # Swing: fresh 1h breakout (only on the first 15m candle after it, so we don't chase)
-        brk_up = (d["close_1h"] > d["hh48_1h"]) & (d["close_1h"].shift(1) <= d["hh48_1h"].shift(1))
-        brk_dn = (d["close_1h"] < d["ll48_1h"]) & (d["close_1h"].shift(1) >= d["ll48_1h"].shift(1))
-        swing_long = bull & up_4h & brk_up & vol_ok_1h & trending & live
-        swing_short = bear & dn_4h & brk_dn & vol_ok_1h & trending & live
-
-        # Day: hot coin, pullback in the 1h trend, 15m RSI turns
-        rsi_up = (d["rsi"] > 40) & (d["rsi"].shift(1) <= 40) & (d["close"] > d["ema20"])
-        rsi_dn = (d["rsi"] < 60) & (d["rsi"].shift(1) >= 60) & (d["close"] < d["ema20"])
-        day_long = bull & btc_up_1h & up_1h & hot & rsi_up & live
-        day_short = bear & btc_dn_1h & dn_1h & hot & rsi_dn & live
-
-        # swing takes priority when both fire
-        d.loc[day_long, ["enter_long", "enter_tag"]] = (1, "day_long")
-        d.loc[swing_long, ["enter_long", "enter_tag"]] = (1, "swing_long")
-        d.loc[day_short, ["enter_short", "enter_tag"]] = (1, "day_short")
-        d.loc[swing_short, ["enter_short", "enter_tag"]] = (1, "swing_short")
+        go_long = ok & bull & (d["rank_up"] <= self.TOP_N) & (d["score"] > 0) & (d["close"] > d["ema150"])
+        go_short = ok & bear & (d["rank_dn"] <= self.TOP_N) & (d["score"] < 0) & (d["close"] < d["ema150"])
+        d.loc[go_long, ["enter_long", "enter_tag"]] = (1, "mom_long")
+        d.loc[go_short, ["enter_short", "enter_tag"]] = (1, "mom_short")
         return d
 
     def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
-        # Applies to swing trades only (day trades ignore exit signals, see custom_exit/confirm_trade_exit).
         d = dataframe
-        d.loc[d["close_4h"] < d["ema50_4h"], ["exit_long", "exit_tag"]] = (1, "swing_trend_end")
-        d.loc[d["close_4h"] > d["ema50_4h"], ["exit_short", "exit_tag"]] = (1, "swing_trend_end")
+        reb = d["rebalance"] == 1
+        # unranked (NaN) counts as "fell out"; a regime flip closes the wrong side
+        out_long = reb & ((d["rank_up"].fillna(1e9) > self.EXIT_RANK) | (d["btc_bull_1d"] == 0))
+        out_short = reb & ((d["rank_dn"].fillna(1e9) > self.EXIT_RANK) | (d["btc_bull_1d"] == 1))
+        d.loc[out_long, ["exit_long", "exit_tag"]] = (1, "rank_exit")
+        d.loc[out_short, ["exit_short", "exit_tag"]] = (1, "rank_exit")
         return d
 
-    def confirm_trade_exit(self, pair, trade, order_type, amount, rate, time_in_force,
-                           exit_reason, current_time, **kwargs) -> bool:
-        # 4h trend exit signal is for swing trades; day trades have their own exits.
-        if exit_reason == "swing_trend_end" and (trade.enter_tag or "").startswith("day"):
-            return False
-        return True
-
-    # ---------- stops and exits ----------
+    # ---------- stops and sizing ----------
     def _last_row(self, pair):
         df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
         if df is None or df.empty:
@@ -233,18 +207,15 @@ class TradelineStrategy(IStrategy):
         return df.iloc[-1]
 
     def _entry_atr(self, trade) -> float | None:
-        """ATR in price units, frozen at the first check after entry (15m ATR for day, 1h for swing)."""
+        """Daily ATR in price units, frozen at the first check after entry."""
         atr = trade.get_custom_data("entry_atr")
         if atr:
             return atr
         row = self._last_row(trade.pair)
-        if row is None:
+        if row is None or not row["atr_d"] or row["atr_d"] != row["atr_d"]:
             return None
-        atr = row["atr"] if (trade.enter_tag or "").startswith("day") else row["atr_1h"]
-        if not atr or atr != atr:
-            return None
-        trade.set_custom_data("entry_atr", float(atr))
-        return float(atr)
+        trade.set_custom_data("entry_atr", float(row["atr_d"]))
+        return float(row["atr_d"])
 
     def custom_stoploss(self, pair, trade, current_time, current_rate, current_profit,
                         after_fill, **kwargs) -> float | None:
@@ -252,31 +223,24 @@ class TradelineStrategy(IStrategy):
         if atr is None:
             return None                                      # keep the current stop
         sign = -1 if trade.is_short else 1
-        if (trade.enter_tag or "").startswith("day"):
-            stop = trade.open_rate - sign * self.DAY_STOP_ATR * atr          # fixed, no trailing
+        best = trade.min_rate if trade.is_short else trade.max_rate
+        moved = sign * ((best or trade.open_rate) - trade.open_rate)
+        if moved >= self.TRAIL_AFTER_ATR * atr:
+            stop = current_rate - sign * self.TRAIL_ATR * atr
         else:
-            best = trade.min_rate if trade.is_short else trade.max_rate
-            moved = sign * ((best or trade.open_rate) - trade.open_rate)
-            if moved >= self.SWING_TRAIL_AFTER_ATR * atr:
-                stop = current_rate - sign * self.SWING_ATR_MULT * atr      # trail once in profit
-            else:
-                stop = trade.open_rate - sign * self.SWING_STOP_ATR * atr   # fixed initial stop
+            stop = trade.open_rate - sign * self.STOP_ATR * atr
         # Freqtrade never loosens a stop, so the trail only ratchets in the trade's favour.
         return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short,
                                       leverage=trade.leverage)
 
     def custom_stake_amount(self, pair, current_time, current_rate, proposed_stake, min_stake,
                             max_stake, leverage, entry_tag, side, **kwargs) -> float:
-        """Size every trade so hitting its initial stop loses about RISK_PER_TRADE of the account.
-        Volatile coins get small positions, calm ones bigger (never above max_stake)."""
+        """Size each trade so its initial stop costs ~RISK_PER_TRADE of the account."""
         row = self._last_row(pair)
-        if row is None:
+        if row is None or not current_rate:
             return proposed_stake
-        if (entry_tag or "").startswith("day"):
-            dist = self.DAY_STOP_ATR * row["atr"]
-        else:
-            dist = self.SWING_STOP_ATR * row["atr_1h"]
-        if not dist or dist != dist or not current_rate:
+        dist = self.STOP_ATR * row["atr_d"]
+        if not dist or dist != dist:
             return proposed_stake
         equity = self.wallets.get_total_stake_amount() if self.wallets else proposed_stake
         stake = equity * self.RISK_PER_TRADE / (dist / current_rate) / leverage
@@ -343,12 +307,6 @@ class TradelineStrategy(IStrategy):
     def custom_exit(self, pair, trade, current_time, current_rate, current_profit, **kwargs):
         if self.EXIT_BEFORE_EVENTS and self._event_soon():
             return "exit_before_event"
-        if (trade.enter_tag or "").startswith("day"):
-            if current_time - trade.open_date_utc >= timedelta(hours=self.DAY_MAX_HOURS):
-                return "day_time_limit"
-            atr = self._entry_atr(trade)
-            if atr and current_profit >= self.DAY_ATR_MULT * atr / trade.open_rate:
-                return "day_target"
         return None
 
     def _event_soon(self) -> bool:
