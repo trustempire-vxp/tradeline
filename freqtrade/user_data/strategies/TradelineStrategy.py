@@ -29,6 +29,8 @@ Safety parts are unchanged from the placeholder:
   - protections: CooldownPeriod, StoplossGuard, MaxDrawdown
   - leverage(): fixed low leverage
   - stop-loss held on Bybit (config: order_types.stoploss_on_exchange = true)
+  - real-money guard: with dry_run false, entries are blocked unless exchange.demo_trading is true
+    or TRADELINE_ALLOW_REAL_MONEY=yes is set in the container's environment
 """
 import logging
 import os
@@ -272,6 +274,12 @@ class TradelineStrategy(IStrategy):
                             current_time, entry_tag, side, **kwargs) -> bool:
         if self._simulating():
             return True                       # backtests only; dry-run/live always check below
+        if (self.dp.runmode == RunMode.LIVE
+                and not self.config["exchange"].get("demo_trading", False)
+                and os.environ.get("TRADELINE_ALLOW_REAL_MONEY") != "yes"):
+            logger.warning(f"entry blocked on {pair}: live mode without Bybit demo_trading "
+                           "(set TRADELINE_ALLOW_REAL_MONEY=yes only when you mean real money)")
+            return False                      # real-money guard: demo or dry-run unless explicitly allowed
         if self._guard_until and current_time < self._guard_until:
             logger.info(f"entry blocked on {pair}: price guard until {self._guard_until}")
             return False

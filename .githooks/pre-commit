@@ -19,8 +19,8 @@ def walk(o, path=""):
                 walk(v, f"{path}.{k}")
     elif isinstance(o, list):
         if o: print(path)
-    elif o not in ("", None):
-        print(path)
+    elif isinstance(o, str) and o != "":
+        print(path)                     # settings like dry_run/demo_trading (booleans) are allowed
 walk(d)')
   if [ -n "$bad" ]; then echo "pre-commit: secrets.json has real values at: $(echo $bad)"; fail=1; fi
 fi
