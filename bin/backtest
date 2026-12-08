@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Backtests TradelineStrategy on real Bybit data, on this server, without touching the running bot.
 #
-#   bin/backtest                     # full run: pair list, download, 4 half-year backtests, bias check
+#   bin/backtest                     # full run: pair list, download, 4 half-year backtests, lookahead check
 #   bin/backtest --no-download   # reuse data already downloaded
 #
 # Runs in one-off freqtrade containers (same image, same 1.2 GB memory cap) and writes to
 # freqtrade/user_data/backtest_results/. The live/dry-run bot keeps running; this never places orders.
+#
+# Freqtrade's own lookahead-analysis can't judge this strategy (it reruns one pair alone, which
+# breaks a ranking across coins), so step 5 checks for lookahead another way: a backtest cut 2 months
+# early must produce exactly the same trades as the full one up to that point.
 #
 # Caveat: the pair list is TODAY's top ~100 by volume, so older periods are flattered by survivorship
 # bias (coins that died are missing). Treat results as optimistic.
@@ -25,8 +29,8 @@ ft() { docker compose run --rm --no-deps -T freqtrade "$@"; }
 d() { date -u -d "$1" +%Y%m%d; }
 END=$(d "today")
 START=$(d "2 years ago")
-DATA_START=$(d "2 years ago - 140 days")   # warm-up: 800 candles of 4h
-BTC_D_START=$(d "2 years ago - 840 days")  # warm-up: 800 candles of BTC 1d
+DATA_START=$(d "2 years ago - 60 days")    # warm-up: 300 candles of 4h
+BTC_D_START=$(d "2 years ago - 320 days")  # warm-up: 300 candles of BTC 1d
 
 # Backtests and pairlist tests run in dry-run mode, which Freqtrade refuses to combine with Bybit
 # demo trading, so switch demo_trading off for these one-off runs only (the bot itself is unaffected).
@@ -51,10 +55,10 @@ PY
 BT_CFG="--config user_data/config.json --config user_data/secrets.json --config user_data/backtest_results/backtest-config.json"
 
 if [ "$DOWNLOAD" = 1 ]; then
-  echo "== 2/5 Download data $DATA_START..$END (15m 1h 4h, funding and mark prices)"
-  ft download-data $BT_CFG --trading-mode futures --timeframes 15m 1h 4h \
+  echo "== 2/5 Download data $DATA_START..$END (4h, funding and mark prices)"
+  ft download-data $BT_CFG --trading-mode futures --timeframes 4h \
      --timerange "$DATA_START-$END" --pairs-file user_data/backtest_results/pairs.json
-  ft download-data $BT_CFG --trading-mode futures --timeframes 1d 1h 4h \
+  ft download-data $BT_CFG --trading-mode futures --timeframes 1d 4h \
      --timerange "$BTC_D_START-$END" -p BTC/USDT:USDT
 else
   echo "== 2/5 Skipping download"
@@ -62,9 +66,10 @@ fi
 
 run_bt() {  # $1 timerange, $2 label
   echo "== Backtest $2 ($1)" | tee -a "$LOG"
+  mkdir -p "$OUT/$2-$STAMP"
   ft backtesting $BT_CFG --strategy TradelineStrategy --timerange "$1" \
      --enable-protections --breakdown month --cache none \
-     --export trades --backtest-filename "user_data/backtest_results/bt-$2-$STAMP.json" \
+     --export trades --backtest-directory "user_data/backtest_results/$2-$STAMP" \
      2>&1 | grep -v " - INFO - " | tee -a "$LOG"
 }
 
@@ -77,11 +82,26 @@ for n in 4 3 2 1; do
   run_bt "$a-$b" "h$((5 - n))"
 done
 
-echo "== 5/5 Lookahead bias check (20 pairs, last 6 months)" | tee -a "$LOG"
-SIX=$(d "6 months ago")
-PAIRS20=$(python3 -c "import json;print(' '.join(json.load(open('$OUT/pairs.json'))[:20]))")
-ft lookahead-analysis $BT_CFG --strategy TradelineStrategy --timerange "$SIX-$END" -p $PAIRS20 \
-   --minimum-trade-amount 10 --targeted-trade-amount 30 2>&1 | grep -v " - INFO - " | tail -8 | tee -a "$LOG"
+echo "== 5/5 Lookahead check: last window cut 2 months early must match the full run" | tee -a "$LOG"
+CUT=$(d "2 months ago")
+run_bt "$(d "6 months ago")-$CUT" cut >/dev/null
+python3 - "$OUT/cut-$STAMP" "$OUT/h4-$STAMP" "$CUT" <<'PY' | tee -a "$LOG"
+import glob, json, sys, zipfile
+from datetime import datetime, timedelta
+def trades(folder):
+    z = zipfile.ZipFile(sorted(glob.glob(folder + "/*.zip"))[-1])
+    name = [n for n in z.namelist() if n.endswith(".json") and "config" not in n and "market" not in n][0]
+    t = json.loads(z.read(name))["strategy"]["TradelineStrategy"]["trades"]
+    return t
+cut = (datetime.strptime(sys.argv[3], "%Y%m%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+key = lambda x: (x["pair"], x["open_date"], x["close_date"], x["is_short"], round(x["profit_ratio"], 6))
+a = sorted(key(x) for x in trades(sys.argv[1]) if x["close_date"] < cut)
+b = sorted(key(x) for x in trades(sys.argv[2]) if x["close_date"] < cut)
+if a == b:
+    print(f"OK: {len(a)} trades closed before {cut} are identical in both runs (no lookahead)")
+else:
+    print(f"WARNING: runs differ before {cut} ({len(a)} vs {len(b)} trades): possible lookahead, tell Claude")
+PY
 
 echo
 echo "Done. Summary: $LOG"
