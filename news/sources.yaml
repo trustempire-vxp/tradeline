@@ -29,6 +29,7 @@ sources:
 
   # ---------- crypto ----------
   - { name: cryptopanic,   type: cryptopanic, category: crypto,  weight: 0.8, interval: 120,
+      # Optional and paid-only: skipped automatically while CRYPTOPANIC_KEY is empty in .env.
       # Check the exact endpoint on your CryptoPanic API page; v2 developer endpoint shown here.
       url: "https://cryptopanic.com/api/developer/v2/posts/", filter: important }
   - { name: finnhub_crypto, type: finnhub, category: crypto,     weight: 0.8, interval: 120, finnhub_category: crypto }

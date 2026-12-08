@@ -291,8 +291,23 @@ def cleanup(conn) -> None:
     conn.execute("delete from news.events where release_at < now() - interval '90 days'")
 
 
+KEY_FOR_TYPE = {"finnhub": "FINNHUB_KEY", "cryptopanic": "CRYPTOPANIC_KEY", "calendar": "FINANCE_CALENDAR_KEY"}
+
+
+def active_sources() -> list[dict]:
+    """Sources whose API key is empty in .env are skipped, so an optional paid source can be left out."""
+    out = []
+    for s in CONFIG["sources"]:
+        key = KEY_FOR_TYPE.get(s["type"])
+        if key and not os.environ.get(key, "").strip():
+            log.info("skipping %s: %s is empty", s["name"], key)
+            continue
+        out.append(s)
+    return out
+
+
 def main() -> None:
-    sources = CONFIG["sources"]
+    sources = active_sources()
     next_due = {s["name"]: 0.0 for s in sources}
     fails = {s["name"]: 0 for s in sources}
     ok_recent: dict[str, float] = {}
