@@ -1,5 +1,3 @@
-.env
-freqtrade/user_data/secrets.json
 freqtrade/user_data/logs/*
 !freqtrade/user_data/logs/.gitkeep
 freqtrade/user_data/data/

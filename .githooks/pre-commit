@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Refuses a commit that would put a real key into .env or freqtrade/user_data/secrets.json.
+# Those files live in git with empty values only. Enabled by bin/gen-secrets (core.hooksPath=.githooks).
+set -euo pipefail
+fail=0
+if git diff --cached --name-only | grep -qx ".env"; then
+  # every KEY=value line whose key looks secret must be empty in the staged version
+  bad=$(git show :.env | grep -E '^[A-Z0-9_]*(TOKEN|KEY|PASSWORD|SECRET|CHAT_ID|_URL)=.+' | cut -d= -f1 || true)
+  if [ -n "$bad" ]; then echo "pre-commit: .env has real values for: $(echo $bad)"; fail=1; fi
+fi
+if git diff --cached --name-only | grep -qx "freqtrade/user_data/secrets.json"; then
+  bad=$(git show :freqtrade/user_data/secrets.json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+def walk(o, path=""):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k != "username":
+                walk(v, f"{path}.{k}")
+    elif isinstance(o, list):
+        if o: print(path)
+    elif o not in ("", None):
+        print(path)
+walk(d)')
+  if [ -n "$bad" ]; then echo "pre-commit: secrets.json has real values at: $(echo $bad)"; fail=1; fi
+fi
+if [ "$fail" = 1 ]; then
+  echo "Commit refused: keys must never go into git. Run: git restore --staged .env freqtrade/user_data/secrets.json"
+  exit 1
+fi

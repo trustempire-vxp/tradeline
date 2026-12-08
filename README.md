@@ -78,9 +78,9 @@ died are missing), so treat them as optimistic. After changing the strategy: `do
 Follow the build checklist. In short:
 
 ```bash
-cp .env.example .env && chmod 600 .env && bin/gen-secrets && nano .env
-cp freqtrade/user_data/secrets.example.json freqtrade/user_data/secrets.json && chmod 600 freqtrade/user_data/secrets.json
-nano freqtrade/user_data/secrets.json
+bin/gen-secrets                       # run FIRST: protects your keys from git, generates passwords
+nano .env                             # fill the FILL keys
+nano freqtrade/user_data/secrets.json # Bybit key/secret, Telegram token, chat id, your user id
 docker compose up -d --build
 bin/backup-init && bin/backup && bin/install-cron
 ```
@@ -91,4 +91,9 @@ there (for example BTC, ETH, SOL, XRP, DOGE). A market-wide veto (`*`) still cov
 Edit `news/sources.yaml` to add or weight news sources; `docker compose restart news` applies it.
 The FOMC dates in `sources.yaml` need a yearly update from federalreserve.gov.
 
-Never commit `.env` or `secrets.json` (both are in `.gitignore`).
+`.env` and `freqtrade/user_data/secrets.json` are in the repo with **empty values only**. `bin/gen-secrets`
+marks both as skip-worktree (git ignores your local edits, so `git add -A` can't pick up keys) and turns on
+`.githooks/pre-commit`, which refuses any commit with a filled-in key. Run it once on every fresh clone
+before typing a key. If a template change upstream ever makes `git pull` complain about these files:
+`git update-index --no-skip-worktree .env freqtrade/user_data/secrets.json && git stash && git pull && git stash pop`,
+then run `bin/gen-secrets` again.
