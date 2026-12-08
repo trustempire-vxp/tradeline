@@ -36,7 +36,7 @@ FAST_EVERY_S = 20
 MAX_STORIES = 40
 VETO_MIN, VETO_MAX = 15, 240
 
-client = anthropic.Anthropic(max_retries=3, timeout=90)
+client = None  # created in main() once ANTHROPIC_API_KEY is known to be set
 
 
 # ---------------- output shapes (validated by the SDK, then checked again below) ----------------
@@ -235,6 +235,13 @@ def run(conn, kind: str) -> None:
 
 
 def main() -> None:
+    global client
+    if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        # Optional: without a key there are no AI vetoes; the kill switch, blackouts and price guard still work.
+        log.warning("ANTHROPIC_API_KEY is empty: analyst is idle. Add the key to .env and restart to enable it.")
+        while True:
+            time.sleep(3600)
+    client = anthropic.Anthropic(max_retries=3, timeout=90)
     last_regular = 0.0
     while True:
         try:
