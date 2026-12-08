@@ -33,8 +33,9 @@ sources:
       # Check the exact endpoint on your CryptoPanic API page; v2 developer endpoint shown here.
       url: "https://cryptopanic.com/api/developer/v2/posts/", filter: important }
   - { name: finnhub_crypto, type: finnhub, category: crypto,     weight: 0.8, interval: 120, finnhub_category: crypto }
-  - { name: coindesk,      type: rss,     category: crypto,      weight: 1.0, interval: 90,
-      url: "https://www.coindesk.com/arc/outboundfeeds/rss/" }
+  # CoinDesk's RSS answers 403 to servers, so it's off. Cointelegraph, The Block, Decrypt and Finnhub cover crypto.
+  # - { name: coindesk,      type: rss,     category: crypto,      weight: 1.0, interval: 90,
+  #     url: "https://www.coindesk.com/arc/outboundfeeds/rss/" }
   - { name: theblock,      type: rss,     category: crypto,      weight: 1.0, interval: 90,
       url: "https://www.theblock.co/rss.xml" }
   - { name: cointelegraph, type: rss,     category: crypto,      weight: 0.8, interval: 90,
