@@ -6,17 +6,34 @@
   "dry_run_wallet": 1000,
   "trading_mode": "futures",
   "margin_mode": "isolated",
-  "max_open_trades": 3,
+  "max_open_trades": 5,
   "stake_currency": "USDT",
   "stake_amount": "unlimited",
   "tradable_balance_ratio": 0.9,
   "fiat_display_currency": "USD",
   "cancel_open_orders_on_exit": false,
   "force_entry_enable": false,
-  "unfilledtimeout": { "entry": 10, "exit": 10, "exit_timeout_count": 0, "unit": "minutes" },
-  "entry_pricing": { "price_side": "same", "use_order_book": true, "order_book_top": 1, "price_last_balance": 0.0,
-                     "check_depth_of_market": { "enabled": false, "bids_to_ask_delta": 1 } },
-  "exit_pricing": { "price_side": "same", "use_order_book": true, "order_book_top": 1 },
+  "unfilledtimeout": {
+    "entry": 10,
+    "exit": 10,
+    "exit_timeout_count": 0,
+    "unit": "minutes"
+  },
+  "entry_pricing": {
+    "price_side": "same",
+    "use_order_book": true,
+    "order_book_top": 1,
+    "price_last_balance": 0.0,
+    "check_depth_of_market": {
+      "enabled": false,
+      "bids_to_ask_delta": 1
+    }
+  },
+  "exit_pricing": {
+    "price_side": "same",
+    "use_order_book": true,
+    "order_book_top": 1
+  },
   "order_types": {
     "entry": "limit",
     "exit": "limit",
@@ -33,18 +50,57 @@
     "secret": "",
     "ccxt_config": {},
     "ccxt_async_config": {},
-    "pair_whitelist": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
-    "pair_blacklist": []
+    "pair_whitelist": [],
+    "pair_blacklist": [
+      "^(USDC|USDE|FDUSD|TUSD|DAI|BUSD|PYUSD|USDD|USD1|RLUSD|XAUT|PAXG)/.*"
+    ]
   },
-  "pairlists": [{ "method": "StaticPairList" }],
+  "pairlists": [
+    {
+      "method": "VolumePairList",
+      "number_assets": 100,
+      "sort_key": "quoteVolume",
+      "min_value": 5000000,
+      "refresh_period": 1800
+    },
+    {
+      "method": "DelistFilter",
+      "max_days_from_now": 7
+    },
+    {
+      "method": "AgeFilter",
+      "min_days_listed": 30
+    },
+    {
+      "method": "PriceFilter",
+      "low_price_ratio": 0.002
+    },
+    {
+      "method": "SpreadFilter",
+      "max_spread_ratio": 0.003
+    },
+    {
+      "method": "RangeStabilityFilter",
+      "lookback_days": 10,
+      "min_rate_of_change": 0.03,
+      "refresh_period": 86400
+    }
+  ],
   "telegram": {
     "enabled": true,
     "token": "",
     "chat_id": "",
     "notification_settings": {
-      "status": "on", "warning": "on", "startup": "on",
-      "entry": "on", "entry_fill": "on", "exit": "on", "exit_fill": "on",
-      "protection_trigger": "on", "protection_trigger_global": "on", "strategy_msg": "on"
+      "status": "on",
+      "warning": "on",
+      "startup": "on",
+      "entry": "on",
+      "entry_fill": "on",
+      "exit": "on",
+      "exit_fill": "on",
+      "protection_trigger": "on",
+      "protection_trigger_global": "on",
+      "strategy_msg": "on"
     }
   },
   "api_server": {
@@ -59,5 +115,8 @@
     "username": "",
     "password": ""
   },
-  "internals": { "process_throttle_secs": 5, "heartbeat_interval": 60 }
+  "internals": {
+    "process_throttle_secs": 5,
+    "heartbeat_interval": 60
+  }
 }

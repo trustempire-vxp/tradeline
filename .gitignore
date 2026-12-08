@@ -7,3 +7,4 @@ freqtrade/user_data/*.sqlite*
 backup/
 __pycache__/
 *.pyc
+freqtrade/user_data/backtest_results/
