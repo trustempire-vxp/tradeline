@@ -1,11 +1,82 @@
 #!/usr/bin/env bash
-# Backtests the strategy on Bybit history in a throwaway container (the running bot is not touched).
-#   bin/backtest                 from 2023-01-01 to now
-#   bin/backtest 20250101-       custom range (YYYYMMDD-YYYYMMDD)
+# Backtests TradelineStrategy on real Bybit data, on this server, without touching the running bot.
+#
+#   bin/backtest                     # full run: pair list, download, 4 half-year backtests, bias check
+#   bin/backtest --no-download   # reuse data already downloaded
+#
+# Runs in one-off freqtrade containers (same image, same 1.2 GB memory cap) and writes to
+# freqtrade/user_data/backtest_results/. The live/dry-run bot keeps running; this never places orders.
+#
+# Caveat: the pair list is TODAY's top ~100 by volume, so older periods are flattered by survivorship
+# bias (coins that died are missing). Treat results as optimistic.
 source "$(dirname "$0")/_lib.sh"
-TR="${1:-20230101-}"
-FT=(docker compose run --rm --no-deps -e PG_GUARD_DSN= freqtrade)
-CFG=(--config user_data/config.json --config user_data/secrets.json)
-"${FT[@]}" download-data "${CFG[@]}" --timerange "$TR" --timeframes 1h 4h --trading-mode futures
-"${FT[@]}" backtesting "${CFG[@]}" --strategy TradelineStrategy --timerange "$TR" \
-  --breakdown month --export trades --cache none
+
+DOWNLOAD=1
+[ "${1:-}" = "--no-download" ] && DOWNLOAD=0
+
+UD=freqtrade/user_data
+OUT=$UD/backtest_results
+mkdir -p "$OUT"
+STAMP=$(date -u +%Y%m%d-%H%M)
+LOG="$OUT/summary-$STAMP.txt"
+
+ft() { docker compose run --rm --no-deps -T freqtrade "$@"; }
+
+d() { date -u -d "$1" +%Y%m%d; }
+END=$(d "today")
+START=$(d "2 years ago")
+DATA_START=$(d "2 years ago - 140 days")   # warm-up: 800 candles of 4h
+BTC_D_START=$(d "2 years ago - 840 days")  # warm-up: 800 candles of BTC 1d
+
+echo "== 1/5 Current pair list (top ~100 by volume, after filters)"
+ft test-pairlist --config user_data/config.json --config user_data/secrets.json --print-json \
+  | grep -E '^\[' | tail -1 > "$OUT/pairs.json"
+python3 - "$OUT/pairs.json" <<'PY'
+import json, sys
+pairs = json.load(open(sys.argv[1]))
+if "BTC/USDT:USDT" not in pairs:
+    pairs.append("BTC/USDT:USDT")
+json.dump(pairs, open(sys.argv[1], "w"))
+cfg = {"pairlists": [{"method": "StaticPairList"}],
+       "exchange": {"pair_whitelist": pairs},
+       "telegram": {"enabled": False}, "api_server": {"enabled": False}}
+json.dump(cfg, open(sys.argv[1].replace("pairs.json", "backtest-config.json"), "w"), indent=1)
+print(f"{len(pairs)} pairs")
+PY
+BT_CFG="--config user_data/config.json --config user_data/secrets.json --config user_data/backtest_results/backtest-config.json"
+
+if [ "$DOWNLOAD" = 1 ]; then
+  echo "== 2/5 Download data $DATA_START..$END (15m 1h 4h, funding and mark prices)"
+  ft download-data $BT_CFG --trading-mode futures --timeframes 15m 1h 4h \
+     --timerange "$DATA_START-$END" --pairs-file user_data/backtest_results/pairs.json
+  ft download-data $BT_CFG --trading-mode futures --timeframes 1d 1h 4h \
+     --timerange "$BTC_D_START-$END" -p BTC/USDT:USDT
+else
+  echo "== 2/5 Skipping download"
+fi
+
+run_bt() {  # $1 timerange, $2 label
+  echo "== Backtest $2 ($1)" | tee -a "$LOG"
+  ft backtesting $BT_CFG --strategy TradelineStrategy --timerange "$1" \
+     --enable-protections --breakdown month --cache none \
+     --export trades --backtest-filename "user_data/backtest_results/bt-$2-$STAMP.json" \
+     2>&1 | grep -v " - INFO - " | tee -a "$LOG"
+}
+
+# Half-year windows keep each run inside the container's 1.2 GB memory cap with ~100 pairs.
+# The strategy's settings were chosen before any of these runs, so all four are out of sample.
+echo "== 3-4/5 Backtests, 4 half-year windows"
+for n in 4 3 2 1; do
+  a=$(d "$((n * 6)) months ago"); b=$(d "$(((n - 1) * 6)) months ago")
+  [ "$n" = 1 ] && b=$END
+  run_bt "$a-$b" "h$((5 - n))"
+done
+
+echo "== 5/5 Lookahead bias check (20 pairs, last 6 months)" | tee -a "$LOG"
+SIX=$(d "6 months ago")
+PAIRS20=$(python3 -c "import json;print(' '.join(json.load(open('$OUT/pairs.json'))[:20]))")
+ft lookahead-analysis $BT_CFG --strategy TradelineStrategy --timerange "$SIX-$END" -p $PAIRS20 \
+   --minimum-trade-amount 10 --targeted-trade-amount 30 2>&1 | grep -v " - INFO - " | tail -8 | tee -a "$LOG"
+
+echo
+echo "Done. Summary: $LOG"
