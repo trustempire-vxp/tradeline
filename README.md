@@ -71,6 +71,9 @@ bin/backtest --no-download  # rerun on the data you already have
 STRATEGY=TradelineNNFX bin/backtest   # test the NNFX-style 5-indicator strategy instead
 ```
 
+To make the bot trade a different strategy, add the line `FT_STRATEGY=TradelineNNFX` to `.env` and run
+`docker compose up -d freqtrade` (without the line it runs `TradelineStrategy`).
+
 Runs in separate containers; the live bot keeps running. The summary lands in
 `freqtrade/user_data/backtest_results/summary-*.txt`. Look at total profit, max drawdown, number of
 trades, win rate, the monthly breakdown and the per-tag table (mom_long vs mom_short).

@@ -47,7 +47,7 @@ services:
       trade
       --config user_data/config.json
       --config user_data/secrets.json
-      --strategy TradelineStrategy
+      --strategy ${FT_STRATEGY:-TradelineStrategy}
       --logfile user_data/logs/freqtrade.log
       --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade
     ports:
