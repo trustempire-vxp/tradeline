@@ -40,7 +40,7 @@ Freqtrade checks, before every entry, in `confirm_trade_entry` (fails closed if 
 Plus the price guard (3% range in 5 one-minute candles blocks entries for 30 minutes) and Freqtrade
 protections (cooldown, stoploss guard, max drawdown). Open trades always keep their stop-loss on Bybit.
 
-Kill switch limits live in `control.bot_state` (defaults: 3% daily loss, 10% drawdown, 5 errors in 10 minutes).
+Kill switch limits live in `control.bot_state` (defaults: 5% daily loss, 10% drawdown, 5 errors in 10 minutes).
 
 ## Day-to-day commands
 
@@ -56,10 +56,10 @@ docker compose logs -f --tail 100 freqtrade
 
 Telegram (Freqtrade's bot): `/status`, `/profit`, `/stopentry` (pause new entries), `/forceexit all` (flatten).
 
-Change limits, for example a 2% daily loss:
+Change limits, for example a 4% daily loss:
 
 ```bash
-docker compose exec postgres psql -U postgres -d trading -c "update control.bot_state set daily_loss_pct = 2"
+docker compose exec postgres psql -U postgres -d trading -c "update control.bot_state set daily_loss_pct = 4"
 ```
 
 ## Backtesting
