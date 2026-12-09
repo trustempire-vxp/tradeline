@@ -37,7 +37,8 @@ Freqtrade checks, before every entry, in `confirm_trade_entry` (fails closed if 
 2. no active AI veto for the pair or `*`
 3. no economic-calendar blackout (FOMC, CPI, NFP, ...)
 
-Plus the price guard (3% range in 5 one-minute candles blocks entries for 30 minutes) and Freqtrade
+Plus the price guard (a 3% range in 5 one-minute candles blocks entries for 30 minutes: on every coin when
+it's BTC or ETH, with a Telegram message; only on that coin otherwise, logged) and Freqtrade
 protections (cooldown, stoploss guard, max drawdown). Open trades always keep their stop-loss on Bybit.
 
 Kill switch limits live in `control.bot_state` (defaults: 5% daily loss, 10% drawdown, 5 errors in 10 minutes).

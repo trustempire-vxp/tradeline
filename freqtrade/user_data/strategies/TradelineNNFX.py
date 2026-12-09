@@ -53,7 +53,7 @@ class TradelineNNFX(TradelineStrategy):
     MAX_DIST_ATR = 1.0                # 1-ATR rule
 
     def informative_pairs(self):
-        pairs = set(self.dp.current_whitelist())
+        pairs = set(self.dp.current_whitelist()) | set(self.MARKET_GUARD_PAIRS)
         return [] if self._simulating() else [(p, "1m") for p in pairs]   # price guard only
 
     def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
