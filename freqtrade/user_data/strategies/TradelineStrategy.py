@@ -16,7 +16,7 @@ the stop trails at 3 ATR once the trade is 3 ATR in profit. Leverage 1x, stop he
 Safety parts are unchanged:
   - confirm_trade_entry(): kill switch, watchdog liveness, AI vetoes, event blackouts (fails closed),
     real-money guard (live without demo_trading is blocked unless TRADELINE_ALLOW_REAL_MONEY=yes)
-  - bot_loop_start(): price guard for sudden moves
+  - bot_loop_start(): price guard for sudden moves (BTC/ETH: all coins; other coins: that coin only)
   - protections: CooldownPeriod, StoplossGuard, MaxDrawdown (same durations as before, in minutes)
   - leverage(): fixed low leverage
   - stop-loss held on Bybit (config: order_types.stoploss_on_exchange = true)
@@ -112,6 +112,7 @@ class TradelineStrategy(IStrategy):
 
     def informative_pairs(self):
         pairs = set(self.dp.current_whitelist()) | {BTC}
+        pairs |= set(self.MARKET_GUARD_PAIRS)
         out = [] if self._simulating() else [(p, "1m") for p in pairs]   # price guard
         out += [(BTC, "1d")]
         return out
@@ -251,11 +252,17 @@ class TradelineStrategy(IStrategy):
                  entry_tag, side, **kwargs) -> float:
         return min(self.LEVERAGE, max_leverage)
 
+    MARKET_GUARD_PAIRS = ("BTC/USDT:USDT", "ETH/USDT:USDT")
+
     def bot_loop_start(self, current_time: datetime, **kwargs) -> None:
-        """Price guard: lock all new entries after a sudden move in BTC or any traded pair."""
+        """Price guard for sudden moves (3% range within 5 one-minute candles):
+        - BTC or ETH: lock ALL new entries for PRICE_GUARD_LOCK_MIN and notify on Telegram.
+        - any other traded coin: lock new entries on THAT coin only, logged without a message."""
         if self.dp is None or self._simulating():
             return
-        pairs = set(self.dp.current_whitelist()) | {"BTC/USDT:USDT"}
+        if getattr(self, "_pair_guard_until", None) is None:
+            self._pair_guard_until = {}
+        pairs = set(self.dp.current_whitelist()) | set(self.MARKET_GUARD_PAIRS)
         for pair in pairs:
             try:
                 df = self.dp.get_pair_dataframe(pair, "1m")
@@ -265,15 +272,22 @@ class TradelineStrategy(IStrategy):
                 continue
             last = df.tail(5)
             move = last["high"].max() / last["low"].min() - 1
-            if move >= self.PRICE_GUARD_PCT:
-                until = current_time + timedelta(minutes=self.PRICE_GUARD_LOCK_MIN)
+            if move < self.PRICE_GUARD_PCT:
+                continue
+            until = current_time + timedelta(minutes=self.PRICE_GUARD_LOCK_MIN)
+            if pair in self.MARKET_GUARD_PAIRS:
                 if self._guard_until is None or until > self._guard_until + timedelta(minutes=5):
                     self.dp.send_msg(
                         f"Price guard: {pair} moved {move:.1%} in 5 min. "
-                        f"No new entries until {until:%H:%M} UTC.")
-                    logger.warning(f"price guard tripped by {pair}: {move:.2%}")
+                        f"No new entries on any coin until {until:%H:%M} UTC.")
+                    logger.warning(f"market price guard tripped by {pair}: {move:.2%}")
                 self._guard_until = until
-                break
+            else:
+                prev = self._pair_guard_until.get(pair)
+                if prev is None or until > prev + timedelta(minutes=5):
+                    logger.warning(f"price guard: {pair} moved {move:.2%} in 5 min, "
+                                   f"no new entries on {pair} until {until:%H:%M} UTC")
+                self._pair_guard_until[pair] = until
 
     def confirm_trade_entry(self, pair, order_type, amount, rate, time_in_force,
                             current_time, entry_tag, side, **kwargs) -> bool:
@@ -287,6 +301,10 @@ class TradelineStrategy(IStrategy):
             return False                      # real-money guard: demo or dry-run unless explicitly allowed
         if self._guard_until and current_time < self._guard_until:
             logger.info(f"entry blocked on {pair}: price guard until {self._guard_until}")
+            return False
+        pair_until = (getattr(self, "_pair_guard_until", None) or {}).get(pair)
+        if pair_until and current_time < pair_until:
+            logger.info(f"entry blocked on {pair}: coin price guard until {pair_until}")
             return False
         try:
             with psycopg.connect(os.environ["PG_GUARD_DSN"], connect_timeout=2) as conn:
