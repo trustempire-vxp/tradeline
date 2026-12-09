@@ -3,6 +3,7 @@
 #
 #   bin/backtest                     # full run: pair list, download, 4 half-year backtests, lookahead check
 #   bin/backtest --no-download   # reuse data already downloaded
+#   STRATEGY=TradelineNNFX bin/backtest   # test another strategy file (default: TradelineStrategy)
 #
 # Runs in one-off freqtrade containers (same image, same 1.2 GB memory cap) and writes to
 # freqtrade/user_data/backtest_results/. The live/dry-run bot keeps running; this never places orders.
@@ -16,20 +17,21 @@
 source "$(dirname "$0")/_lib.sh"
 
 DOWNLOAD=1
+STRATEGY="${STRATEGY:-TradelineStrategy}"
 [ "${1:-}" = "--no-download" ] && DOWNLOAD=0
 
 UD=freqtrade/user_data
 OUT=$UD/backtest_results
 mkdir -p "$OUT"
 STAMP=$(date -u +%Y%m%d-%H%M)
-LOG="$OUT/summary-$STAMP.txt"
+LOG="$OUT/summary-$STRATEGY-$STAMP.txt"
 
 ft() { docker compose run --rm --no-deps -T freqtrade "$@"; }
 
 d() { date -u -d "$1" +%Y%m%d; }
 END=$(d "today")
 START=$(d "2 years ago")
-DATA_START=$(d "2 years ago - 60 days")    # warm-up: 300 candles of 4h
+DATA_START=$(d "2 years ago - 130 days")   # warm-up: 300 candles of 4h, 120 of 1d
 BTC_D_START=$(d "2 years ago - 320 days")  # warm-up: 300 candles of BTC 1d
 
 # Backtests and pairlist tests run in dry-run mode, which Freqtrade refuses to combine with Bybit
@@ -55,8 +57,8 @@ PY
 BT_CFG="--config user_data/config.json --config user_data/secrets.json --config user_data/backtest_results/backtest-config.json"
 
 if [ "$DOWNLOAD" = 1 ]; then
-  echo "== 2/5 Download data $DATA_START..$END (4h, funding and mark prices)"
-  ft download-data $BT_CFG --trading-mode futures --timeframes 4h \
+  echo "== 2/5 Download data $DATA_START..$END (4h + 1d, funding and mark prices)"
+  ft download-data $BT_CFG --trading-mode futures --timeframes 4h 1d \
      --timerange "$DATA_START-$END" --pairs-file user_data/backtest_results/pairs.json
   ft download-data $BT_CFG --trading-mode futures --timeframes 1d 4h \
      --timerange "$BTC_D_START-$END" -p BTC/USDT:USDT
@@ -67,7 +69,7 @@ fi
 run_bt() {  # $1 timerange, $2 label
   echo "== Backtest $2 ($1)" | tee -a "$LOG"
   mkdir -p "$OUT/$2-$STAMP"
-  ft backtesting $BT_CFG --strategy TradelineStrategy --timerange "$1" \
+  ft backtesting $BT_CFG --strategy "$STRATEGY" --timerange "$1" \
      --enable-protections --breakdown month --cache none \
      --export trades --backtest-directory "user_data/backtest_results/$2-$STAMP" \
      2>&1 | grep -v " - INFO - " | tee -a "$LOG"
@@ -85,13 +87,13 @@ done
 echo "== 5/5 Lookahead check: last window cut 2 months early must match the full run" | tee -a "$LOG"
 CUT=$(d "2 months ago")
 run_bt "$(d "6 months ago")-$CUT" cut >/dev/null
-python3 - "$OUT/cut-$STAMP" "$OUT/h4-$STAMP" "$CUT" <<'PY' | tee -a "$LOG"
+python3 - "$OUT/cut-$STAMP" "$OUT/h4-$STAMP" "$CUT" "$STRATEGY" <<'PY' | tee -a "$LOG"
 import glob, json, sys, zipfile
 from datetime import datetime, timedelta
 def trades(folder):
     z = zipfile.ZipFile(sorted(glob.glob(folder + "/*.zip"))[-1])
     name = [n for n in z.namelist() if n.endswith(".json") and "config" not in n and "market" not in n][0]
-    t = json.loads(z.read(name))["strategy"]["TradelineStrategy"]["trades"]
+    t = json.loads(z.read(name))["strategy"][sys.argv[4]]["trades"]
     return t
 cut = (datetime.strptime(sys.argv[3], "%Y%m%d") - timedelta(days=1)).strftime("%Y-%m-%d")
 key = lambda x: (x["pair"], x["open_date"], x["close_date"], x["is_short"], round(x["profit_ratio"], 6))

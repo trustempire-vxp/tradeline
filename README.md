@@ -12,6 +12,8 @@ switch, a multi-source news collector, a veto-only AI analyst (Claude), and n8n 
 > 5 weakest. A position closes when the coin drops out of the top 15, the regime flips, or its stop hits
 > (2.5x daily ATR, trailing after 3 ATR profit). Each trade risks ~1% of the account. 4h candles, 1x leverage.
 > Backtest it (below) and keep it on demo before real money.
+> An alternative, `TradelineNNFX.py` (No Nonsense Forex style: Kijun baseline, Aroon, DI, ADX, exit; daily
+> candles; half off at +1 ATR), inherits all safety checks; test it with `STRATEGY=TradelineNNFX bin/backtest`.
 > Keep `confirm_trade_entry`, `bot_loop_start` and `custom_exit`'s event exit: they are the safety checks.
 
 ## What runs
@@ -38,7 +40,7 @@ Freqtrade checks, before every entry, in `confirm_trade_entry` (fails closed if 
 Plus the price guard (3% range in 5 one-minute candles blocks entries for 30 minutes) and Freqtrade
 protections (cooldown, stoploss guard, max drawdown). Open trades always keep their stop-loss on Bybit.
 
-Kill switch limits live in `control.bot_state` (defaults: 3% daily loss, 10% drawdown, 5 errors in 10 minutes).
+Kill switch limits live in `control.bot_state` (defaults: 5% daily loss, 10% drawdown, 5 errors in 10 minutes).
 
 ## Day-to-day commands
 
@@ -54,10 +56,10 @@ docker compose logs -f --tail 100 freqtrade
 
 Telegram (Freqtrade's bot): `/status`, `/profit`, `/stopentry` (pause new entries), `/forceexit all` (flatten).
 
-Change limits, for example a 2% daily loss:
+Change limits, for example a 4% daily loss:
 
 ```bash
-docker compose exec postgres psql -U postgres -d trading -c "update control.bot_state set daily_loss_pct = 2"
+docker compose exec postgres psql -U postgres -d trading -c "update control.bot_state set daily_loss_pct = 4"
 ```
 
 ## Backtesting
@@ -66,6 +68,7 @@ docker compose exec postgres psql -U postgres -d trading -c "update control.bot_
 bin/backtest                # today's top-100 list, 2 years of Bybit 4h data, 4 half-year backtests,
                             # then a lookahead check (first run downloads data: 10+ min)
 bin/backtest --no-download  # rerun on the data you already have
+STRATEGY=TradelineNNFX bin/backtest   # test the NNFX-style 5-indicator strategy instead
 ```
 
 Runs in separate containers; the live bot keeps running. The summary lands in

@@ -14,7 +14,7 @@ CREATE TABLE control.bot_state (
   watchdog_seen_at  timestamptz,
   peak_equity       numeric,
   capital_usdt      numeric NOT NULL,
-  daily_loss_pct    numeric NOT NULL DEFAULT 3,
+  daily_loss_pct    numeric NOT NULL DEFAULT 5,
   max_drawdown_pct  numeric NOT NULL DEFAULT 10,
   error_limit       integer NOT NULL DEFAULT 5,
   error_window_min  integer NOT NULL DEFAULT 10,
