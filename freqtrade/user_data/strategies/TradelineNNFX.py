@@ -21,7 +21,7 @@ Entries (NNFX rules):
   - nnfx_cont: continuation: after the trend is established, a fresh C1 signal in the same
                direction with price still on the right side (no volume / 1-ATR rule)
 
-Money management (NNFX): stop 1.5 ATR; at +1 ATR take half off and move the stop to breakeven;
+Money management (NNFX): stop 1.5 ATR (never wider than the 25% hard cap); at +1 ATR take half off and move the stop to breakeven;
 the rest runs until the exit indicator. Risk ~1% of the account per trade (NNFX uses 2%).
 """
 import logging
@@ -125,7 +125,7 @@ class TradelineNNFX(TradelineStrategy):
         if trade.nr_of_successful_exits > 0:
             stop = trade.open_rate                                   # breakeven after TP1
         else:
-            stop = trade.open_rate - sign * self.STOP_ATR * atr
+            stop = trade.open_rate - sign * self._stop_dist(trade.open_rate, atr, trade.leverage)
         return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short,
                                       leverage=trade.leverage)
 

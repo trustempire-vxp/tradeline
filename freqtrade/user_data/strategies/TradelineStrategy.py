@@ -219,6 +219,13 @@ class TradelineStrategy(IStrategy):
         trade.set_custom_data("entry_atr", float(row["atr_d"]))
         return float(row["atr_d"])
 
+    def _stop_dist(self, price: float, atr: float, leverage: float | None = 1.0) -> float:
+        """Initial stop distance in price units: STOP_ATR daily ATRs, but never wider than the hard
+        cap in `stoploss`. Needed because Freqtrade lets custom_stoploss widen the stop right after
+        a fill (after_fill), which would otherwise put a very volatile coin's stop past the cap."""
+        cap = abs(self.stoploss) / (leverage or 1.0) * price
+        return min(self.STOP_ATR * atr, cap)
+
     def custom_stoploss(self, pair, trade, current_time, current_rate, current_profit,
                         after_fill, **kwargs) -> float | None:
         atr = self._entry_atr(trade)
@@ -230,7 +237,7 @@ class TradelineStrategy(IStrategy):
         if moved >= self.TRAIL_AFTER_ATR * atr:
             stop = current_rate - sign * self.TRAIL_ATR * atr
         else:
-            stop = trade.open_rate - sign * self.STOP_ATR * atr
+            stop = trade.open_rate - sign * self._stop_dist(trade.open_rate, atr, trade.leverage)
         # Freqtrade never loosens a stop, so the trail only ratchets in the trade's favour.
         return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short,
                                       leverage=trade.leverage)
@@ -241,8 +248,11 @@ class TradelineStrategy(IStrategy):
         row = self._last_row(pair)
         if row is None or not current_rate:
             return proposed_stake
-        dist = self.STOP_ATR * row["atr_d"]
-        if not dist or dist != dist:
+        atr = row["atr_d"]
+        if not atr or atr != atr:
+            return proposed_stake
+        dist = self._stop_dist(current_rate, atr, leverage)
+        if not dist:
             return proposed_stake
         equity = self.wallets.get_total_stake_amount() if self.wallets else proposed_stake
         stake = equity * self.RISK_PER_TRADE / (dist / current_rate) / leverage
