@@ -16,7 +16,7 @@ the stop trails at 3 ATR once the trade is 3 ATR in profit. Leverage 1x, stop he
 Safety parts are unchanged:
   - confirm_trade_entry(): kill switch, watchdog liveness, AI vetoes, event blackouts (fails closed),
     real-money guard (live without demo_trading is blocked unless TRADELINE_ALLOW_REAL_MONEY=yes)
-  - bot_loop_start(): price guard for sudden moves (BTC/ETH: all coins; other coins: that coin only)
+  - bot_loop_start(): price guard for sudden moves (15% in 5 min) (BTC/ETH: all coins; other coins: that coin only)
   - protections: CooldownPeriod, StoplossGuard, MaxDrawdown (same durations as before, in minutes)
   - leverage(): fixed low leverage
   - stop-loss held on Bybit (config: order_types.stoploss_on_exchange = true)
@@ -86,8 +86,9 @@ class TradelineStrategy(IStrategy):
 
     # --- safety settings (starting values, tune in dry run) ---
     LEVERAGE = 1.0
-    PRICE_GUARD_PCT = 0.03            # 3% range within 5 minutes
-    PRICE_GUARD_LOCK_MIN = 30
+    PRICE_GUARD_PCT = 0.15            # 15% range within 5 minutes
+    PRICE_GUARD_LOCK_MIN = 30         # counted from the spike, not from "now"
+    PRICE_GUARD_STALE_MIN = 3         # skip a coin whose newest 1m candle is older than this
     EXIT_BEFORE_EVENTS = False        # close trades before FOMC/CPI/NFP blackouts
 
     _guard_until: datetime | None = None
@@ -255,13 +256,17 @@ class TradelineStrategy(IStrategy):
     MARKET_GUARD_PAIRS = ("BTC/USDT:USDT", "ETH/USDT:USDT")
 
     def bot_loop_start(self, current_time: datetime, **kwargs) -> None:
-        """Price guard for sudden moves (3% range within 5 one-minute candles):
-        - BTC or ETH: lock ALL new entries for PRICE_GUARD_LOCK_MIN and notify on Telegram.
-        - any other traded coin: lock new entries on THAT coin only, logged without a message."""
+        """Price guard for sudden moves (PRICE_GUARD_PCT range within 5 one-minute candles):
+        - BTC or ETH: lock ALL new entries and notify on Telegram.
+        - any other traded coin: lock new entries on THAT coin only, logged without a message.
+        The lock runs PRICE_GUARD_LOCK_MIN from the candle where the move happened, so the same
+        spike cannot keep extending it. Stale 1m data (feed stuck) is skipped with a warning."""
         if self.dp is None or self._simulating():
             return
         if getattr(self, "_pair_guard_until", None) is None:
             self._pair_guard_until = {}
+        if getattr(self, "_stale_warned", None) is None:
+            self._stale_warned = {}
         pairs = set(self.dp.current_whitelist()) | set(self.MARKET_GUARD_PAIRS)
         for pair in pairs:
             try:
@@ -271,23 +276,38 @@ class TradelineStrategy(IStrategy):
             if df is None or len(df) < 5:
                 continue
             last = df.tail(5)
+            newest = last["date"].iloc[-1].to_pydatetime()
+            if current_time - newest > timedelta(minutes=self.PRICE_GUARD_STALE_MIN + 1):
+                warned = self._stale_warned.get(pair)
+                if warned is None or current_time - warned > timedelta(minutes=30):
+                    logger.warning(f"price guard: 1m data for {pair} is stale (newest candle "
+                                   f"{newest:%H:%M} UTC), skipping it")
+                    self._stale_warned[pair] = current_time
+                continue
             move = last["high"].max() / last["low"].min() - 1
             if move < self.PRICE_GUARD_PCT:
                 continue
-            until = current_time + timedelta(minutes=self.PRICE_GUARD_LOCK_MIN)
+            # lock from the newest candle that set the 5-min high or low, not from now
+            spike_at = max(last.loc[last["high"].idxmax(), "date"],
+                           last.loc[last["low"].idxmin(), "date"]).to_pydatetime()
+            until = spike_at + timedelta(minutes=1 + self.PRICE_GUARD_LOCK_MIN)
+            if until <= current_time:
+                continue
             if pair in self.MARKET_GUARD_PAIRS:
                 if self._guard_until is None or until > self._guard_until + timedelta(minutes=5):
                     self.dp.send_msg(
                         f"Price guard: {pair} moved {move:.1%} in 5 min. "
                         f"No new entries on any coin until {until:%H:%M} UTC.")
-                    logger.warning(f"market price guard tripped by {pair}: {move:.2%}")
-                self._guard_until = until
+                    logger.warning(f"market price guard tripped by {pair}: {move:.2%}, until {until:%H:%M} UTC")
+                if self._guard_until is None or until > self._guard_until:
+                    self._guard_until = until
             else:
                 prev = self._pair_guard_until.get(pair)
                 if prev is None or until > prev + timedelta(minutes=5):
                     logger.warning(f"price guard: {pair} moved {move:.2%} in 5 min, "
                                    f"no new entries on {pair} until {until:%H:%M} UTC")
-                self._pair_guard_until[pair] = until
+                if prev is None or until > prev:
+                    self._pair_guard_until[pair] = until
 
     def confirm_trade_entry(self, pair, order_type, amount, rate, time_in_force,
                             current_time, entry_tag, side, **kwargs) -> bool:
