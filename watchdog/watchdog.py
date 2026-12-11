@@ -32,6 +32,10 @@ LOG_PATH = os.environ.get("FREQTRADE_LOG", "/logs/freqtrade.log")
 
 ERROR_RE = re.compile(r"ExchangeError|TemporaryError|DDosProtection|InvalidOrder|"
                       r"InsufficientFunds|OperationalException|RequestTimeout|NetworkError")
+# Errors that say nothing about API health, only that one coin can't be traded on this account.
+# 110126 = "You must sign the required agreement before trading this contract" (Bybit stock perps).
+# Freqtrade retries these every few seconds, so counting them tripped the kill switch every 30 min.
+IGNORE_RE = re.compile(r'"retCode"\s*:\s*110126')
 HEARTBEAT_RE = re.compile(r"Bot heartbeat")
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 
@@ -68,7 +72,7 @@ class LogTail:
                 ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
                 if HEARTBEAT_RE.search(line):
                     self.last_heartbeat = ts
-                elif not self.first and ERROR_RE.search(line):
+                elif not self.first and ERROR_RE.search(line) and not IGNORE_RE.search(line):
                     self.errors.append(ts)
             self.pos = f.tell()
         self.first = False
