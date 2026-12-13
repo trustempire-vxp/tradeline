@@ -29,6 +29,11 @@ switch, a multi-source news collector, a veto-only AI analyst (Claude), and n8n 
 
 `cloudflared` runs on the host (not in compose). Nothing listens on a public port.
 
+`landing` serves a one-page "this is a private project" notice from `site/` on 127.0.0.1:8081. Point the
+tunnel's public hostnames `tradecentar.com` and `www.tradecentar.com` at `http://localhost:8081`. It exists so the
+bare domain has honest content instead of only login screens, which Google Safe Browsing tends to flag as
+phishing. `trade.` and `n8n.` stay behind Cloudflare Access.
+
 ## Safety model
 
 Freqtrade checks, before every entry, in `confirm_trade_entry` (fails closed if the database is unreachable):

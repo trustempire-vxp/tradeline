@@ -142,6 +142,17 @@ services:
       N8N_RUNNERS_AUTO_SHUTDOWN_TIMEOUT: "15"
     mem_limit: 320m
 
+  landing:
+    <<: *common
+    image: nginx:1.27-alpine
+    volumes:
+      - ./site/index.html:/usr/share/nginx/html/index.html:ro
+      - ./site/robots.txt:/usr/share/nginx/html/robots.txt:ro
+      - ./site/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "127.0.0.1:8081:80"   # plain public page for tradecentar.com, reached only through the tunnel
+    mem_limit: 32m
+
 volumes:
   pg_data: {}
   n8n_data: {}
