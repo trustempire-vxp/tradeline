@@ -29,6 +29,7 @@ import requests
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
@@ -77,10 +78,11 @@ if CORS_ORIGINS:
 
 # ---------- auth ----------
 
-def require_token(request: Request) -> None:
-    header = request.headers.get("authorization", "")
-    scheme, _, token = header.partition(" ")
-    if scheme.lower() != "bearer" or not secrets.compare_digest(token.strip(), API_TOKEN):
+bearer = HTTPBearer(auto_error=False, description="The API_TOKEN from .env")
+
+
+def require_token(creds: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]) -> None:
+    if creds is None or not secrets.compare_digest(creds.credentials.strip(), API_TOKEN):
         raise HTTPException(401, "missing or wrong bearer token", headers={"WWW-Authenticate": "Bearer"})
 
 
