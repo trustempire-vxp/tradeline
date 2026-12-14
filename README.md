@@ -26,6 +26,7 @@ switch, a multi-source news collector, a veto-only AI analyst (Claude), and n8n 
 | `news` | RSS, Finnhub, CryptoPanic, GDELT, Bybit announcements, economic calendar; dedup, urgency, blackouts | No |
 | `analyst` | Claude Haiku tags news, Claude Sonnet may write a veto (block entries 15-240 min) | No |
 | `n8n` + `runners` | Daily and weekly reports, read-only | No |
+| `api` | Read-only JSON API of trades for the app, on 127.0.0.1:8082 | No |
 
 `cloudflared` runs on the host (not in compose). Nothing listens on a public port.
 
@@ -33,6 +34,46 @@ switch, a multi-source news collector, a veto-only AI analyst (Claude), and n8n 
 tunnel's public hostnames `tradecentar.com` and `www.tradecentar.com` at `http://localhost:8081`. It exists so the
 bare domain has honest content instead of only login screens, which Google Safe Browsing tends to flag as
 phishing. `trade.` and `n8n.` stay behind Cloudflare Access.
+
+## Trades API (for the app)
+
+`api` serves Freqtrade's trades as JSON. It reads the `freqtrade` database with the read-only `reporter`
+role, so it can't place, change or close anything. Every route except `/v1/health` needs the header
+`Authorization: Bearer <API_TOKEN>` (`bin/gen-secrets` generates `API_TOKEN` in `.env`).
+
+Expose it with a tunnel public hostname such as `api.tradecentar.com` -> `http://localhost:8082`. Keep it
+**out** of Cloudflare Access: the phone apps can't pass an Access login, the bearer token protects it instead.
+For the web app, add a line `API_CORS_ORIGINS=https://app.yourdomain.com` (comma separated) to `.env`; the phone apps
+don't need it.
+
+| Route | Returns |
+|---|---|
+| `GET /v1/trades` | trades, newest first, with `pagination.total` and `next_offset` |
+| `GET /v1/trades/summary` | counts, win rate, P&L for the same filters |
+| `GET /v1/trades/{id}` | one trade with its orders |
+| `GET /v1/health` | `{"status":"ok"}` when the database answers (no token) |
+| `GET /docs`, `/openapi.json` | interactive docs and the schema (generate the Kotlin client from it) |
+
+Filters for `/v1/trades` and `/v1/trades/summary`:
+
+- `status` = `active` (alias `open`), `closed` or `all` (default)
+- `from`, `to` = ISO date `2026-12-01` or datetime `2026-12-01T08:00:00Z`, in UTC. A date `to` includes that whole day.
+- `date_by` = `opened` or `closed`: which date the range applies to. Default `closed` for `status=closed`, else `opened`.
+- `pair` = `BTC` or `BTC/USDT:USDT`; `side` = `long` or `short`
+- `limit` (1-200, default 50), `offset`, `sort` = `newest` or `oldest` (list only)
+
+```bash
+TOKEN=$(grep ^API_TOKEN= .env | cut -d= -f2)
+curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8082/v1/trades?status=active"
+curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8082/v1/trades?status=closed&from=2026-12-01&to=2026-12-31"
+```
+
+Closed trades carry `profit_abs`/`profit_pct` as Freqtrade booked them (after fees and funding). Active trades
+carry `current_rate` and `unrealized_profit_abs`/`unrealized_profit_pct`, estimated from Bybit's last price
+before fees (null if Bybit doesn't answer). Times are UTC with a `Z`; percentages are plain numbers (1.5 = 1.5%).
+
+On an existing server: `git pull`, run `bin/gen-secrets` (it adds `API_TOKEN` and keeps everything else), then
+`docker compose up -d --build api`.
 
 ## Safety model
 

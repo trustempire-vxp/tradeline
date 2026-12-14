@@ -142,6 +142,25 @@ services:
       N8N_RUNNERS_AUTO_SHUTDOWN_TIMEOUT: "15"
     mem_limit: 320m
 
+  api:
+    <<: *common
+    build: { context: ., dockerfile: api/Dockerfile }
+    depends_on: { postgres: { condition: service_healthy } }
+    environment:
+      # Read-only role that already exists for reports; it cannot change or place trades.
+      FREQTRADE_DSN: postgresql://reporter:${PG_REPORTER_PASSWORD}@postgres:5432/freqtrade
+      API_TOKEN: ${API_TOKEN}
+      CORS_ORIGINS: ${API_CORS_ORIGINS:-}
+    ports:
+      - "127.0.0.1:8082:8000"   # read-only trades API for the app, reached only through the tunnel
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/v1/health',timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    mem_limit: 128m
+
   landing:
     <<: *common
     image: nginx:1.27-alpine

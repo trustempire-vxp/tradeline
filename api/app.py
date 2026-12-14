@@ -1,0 +1,401 @@
+"""
+Tradeline API: read-only JSON over HTTP for the mobile/web app.
+
+Reads Freqtrade's own `trades` and `orders` tables (database `freqtrade`) with the read-only
+`reporter` role. It cannot place, change or close a trade. Every route except /v1/health needs
+`Authorization: Bearer <API_TOKEN>`.
+
+Routes (interactive docs at /docs, schema at /openapi.json for client generation):
+  GET /v1/health                  no auth; 200 when the database answers
+  GET /v1/trades                  list, filtered and paginated
+  GET /v1/trades/summary          counts and P&L for the same filters
+  GET /v1/trades/{id}             one trade with its orders
+
+Conventions: times are ISO 8601 in UTC with a trailing Z; money is in the stake currency (USDT);
+percentages are plain numbers (1.5 means 1.5%).
+"""
+import logging
+import os
+import secrets
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import date, datetime, time as dtime, timedelta, timezone
+from enum import Enum
+from typing import Annotated, Any
+
+import psycopg
+import requests
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("api")
+
+FREQTRADE_DSN = os.environ["FREQTRADE_DSN"]
+API_TOKEN = os.environ.get("API_TOKEN", "").strip()
+CORS_ORIGINS = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
+PRICE_TTL = 15  # seconds a Bybit price snapshot is reused for open-trade P&L
+
+if len(API_TOKEN) < 32:
+    raise SystemExit("API_TOKEN is missing or shorter than 32 characters; run bin/gen-secrets")
+
+pool = ConnectionPool(
+    FREQTRADE_DSN,
+    min_size=1,
+    max_size=4,
+    open=False,
+    kwargs={
+        "connect_timeout": 5,
+        "options": "-c statement_timeout=5000 -c default_transaction_read_only=on -c timezone=UTC",
+        "row_factory": dict_row,
+        "autocommit": True,
+    },
+)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    pool.open(wait=False)
+    yield
+    pool.close()
+
+
+app = FastAPI(title="Tradeline API", version="1.0.0", lifespan=lifespan)
+if CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_methods=["GET"],
+        allow_headers=["Authorization"],
+        max_age=600,
+    )
+
+
+# ---------- auth ----------
+
+def require_token(request: Request) -> None:
+    header = request.headers.get("authorization", "")
+    scheme, _, token = header.partition(" ")
+    if scheme.lower() != "bearer" or not secrets.compare_digest(token.strip(), API_TOKEN):
+        raise HTTPException(401, "missing or wrong bearer token", headers={"WWW-Authenticate": "Bearer"})
+
+
+Auth = Depends(require_token)
+
+
+@app.exception_handler(psycopg.errors.UndefinedTable)
+async def no_tables(_: Request, __: Exception) -> JSONResponse:
+    # Freqtrade creates its tables on first start.
+    return JSONResponse({"detail": "Freqtrade has not created its trades table yet"}, status_code=503)
+
+
+@app.exception_handler(psycopg.OperationalError)
+async def db_down(_: Request, err: Exception) -> JSONResponse:
+    log.warning("database unavailable: %s", err)
+    return JSONResponse({"detail": "database unavailable"}, status_code=503)
+
+
+# ---------- prices for open trades ----------
+
+_prices: dict[str, float] = {}
+_prices_at = 0.0
+_prices_lock = threading.Lock()
+
+
+def bybit_prices() -> dict[str, float]:
+    """Last prices of Bybit linear perps, cached for PRICE_TTL seconds. Empty dict on failure."""
+    global _prices, _prices_at
+    with _prices_lock:
+        if time.monotonic() - _prices_at < PRICE_TTL:
+            return _prices
+        try:
+            r = requests.get("https://api.bybit.com/v5/market/tickers", params={"category": "linear"}, timeout=5)
+            r.raise_for_status()
+            _prices = {t["symbol"]: float(t["lastPrice"]) for t in r.json()["result"]["list"]}
+        except Exception as err:  # P&L of open trades becomes null; the rest still works
+            log.warning("bybit price fetch failed: %s", err)
+            _prices = {}
+        _prices_at = time.monotonic()
+        return _prices
+
+
+def symbol(pair: str) -> str:  # "BTC/USDT:USDT" -> "BTCUSDT"
+    base, _, rest = pair.partition("/")
+    return base + rest.split(":")[0]
+
+
+# ---------- serialisation ----------
+
+def iso(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:  # Freqtrade stores naive UTC
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def num(v: Any, digits: int | None = None) -> float | None:
+    if v is None:
+        return None
+    f = float(v)
+    return round(f, digits) if digits is not None else f
+
+
+TRADE_COLUMNS = """
+  id, pair, base_currency, stake_currency, is_open, is_short, leverage, open_date, close_date,
+  open_rate, close_rate, amount, stake_amount, stop_loss, stop_loss_pct, close_profit, close_profit_abs,
+  realized_profit, exit_reason, enter_tag, strategy, timeframe, funding_fees, trading_mode
+"""
+
+
+def trade_json(r: dict, prices: dict[str, float]) -> dict:
+    is_open = r["is_open"]
+    pair = r["pair"]
+    base, _, rest = pair.partition("/")
+    leverage = num(r["leverage"]) or 1.0
+    opened, closed = r["open_date"], r["close_date"]
+    end = closed or datetime.now(timezone.utc).replace(tzinfo=None)
+
+    current = None
+    unreal_abs = unreal_pct = None
+    if is_open:
+        current = prices.get(symbol(pair))
+        if current is not None and r["open_rate"] and r["amount"]:
+            diff = (current - float(r["open_rate"])) * float(r["amount"])
+            unreal_abs = -diff if r["is_short"] else diff
+            margin = float(r["open_rate"]) * float(r["amount"]) / leverage
+            unreal_pct = unreal_abs / margin * 100 if margin else None
+
+    return {
+        "id": r["id"],
+        "pair": pair,
+        "base": r["base_currency"] or base,
+        "quote": r["stake_currency"] or rest.split(":")[0],
+        "side": "short" if r["is_short"] else "long",
+        "status": "active" if is_open else "closed",
+        "leverage": leverage,
+        "opened_at": iso(opened),
+        "closed_at": iso(closed),
+        "duration_seconds": int((end - opened).total_seconds()) if opened else None,
+        "open_rate": num(r["open_rate"]),
+        "close_rate": num(r["close_rate"]),
+        "current_rate": current,
+        "amount": num(r["amount"]),
+        "stake_amount": num(r["stake_amount"], 4),
+        "stop_loss": num(r["stop_loss"]),
+        "stop_loss_pct": num(r["stop_loss_pct"] * 100, 2) if r["stop_loss_pct"] is not None else None,
+        # Closed trades: final result after fees and funding, as Freqtrade booked it.
+        "profit_abs": None if is_open else num(r["close_profit_abs"], 4),
+        "profit_pct": None if is_open or r["close_profit"] is None else round(float(r["close_profit"]) * 100, 2),
+        # Active trades: estimate from Bybit's last price, before fees and funding. Null if no price.
+        "unrealized_profit_abs": num(unreal_abs, 4),
+        "unrealized_profit_pct": num(unreal_pct, 2),
+        # Profit already taken by partial exits of a trade that is still open.
+        "realized_profit": num(r["realized_profit"], 4),
+        "funding_fees": num(r["funding_fees"], 4),
+        "exit_reason": r["exit_reason"],
+        "enter_tag": r["enter_tag"],
+        "strategy": r["strategy"],
+        "timeframe_minutes": r["timeframe"],
+    }
+
+
+# ---------- filters ----------
+
+class Status(str, Enum):
+    active = "active"
+    open = "open"  # alias of active
+    closed = "closed"
+    all = "all"
+
+
+class DateBy(str, Enum):
+    opened = "opened"
+    closed = "closed"
+
+
+class Side(str, Enum):
+    long = "long"
+    short = "short"
+
+
+class Sort(str, Enum):
+    newest = "newest"
+    oldest = "oldest"
+
+
+def to_utc_naive(raw: str, name: str, end_of_range: bool) -> datetime:
+    """A date means the whole UTC day: `from=2026-12-01` starts at 00:00, `to=2026-12-31` includes that day.
+    A datetime without an offset is read as UTC."""
+    raw = raw.strip()
+    try:
+        if len(raw) == 10:
+            d = datetime.combine(date.fromisoformat(raw), dtime.min)
+            return d + timedelta(days=1) if end_of_range else d
+        if "T" in raw:  # an unescaped "+01:00" in a URL arrives as " 01:00"
+            raw = raw.replace(" ", "+")
+        v = datetime.fromisoformat(raw)
+    except ValueError:
+        raise HTTPException(422, f"`{name}` must be an ISO date (2026-12-01) or datetime (2026-12-01T08:00:00Z)")
+    return v.astimezone(timezone.utc).replace(tzinfo=None) if v.tzinfo else v
+
+
+class Filters:
+    def __init__(
+        self,
+        status: Annotated[Status, Query(description="active (alias: open), closed or all")] = Status.all,
+        from_: Annotated[str | None, Query(
+            alias="from", description="Start, inclusive. ISO date (2026-12-01) or datetime (2026-12-01T08:00:00Z)")] = None,
+        to: Annotated[str | None, Query(
+            description="End. A date includes that whole day; a datetime is exclusive")] = None,
+        date_by: Annotated[DateBy | None, Query(
+            description="Which date `from`/`to` apply to. Default: `closed` when status=closed, else `opened`. "
+                        "`closed` never matches active trades")] = None,
+        pair: Annotated[str | None, Query(
+            max_length=40, description="Coin (BTC) or full pair (BTC/USDT:USDT), case-insensitive")] = None,
+        side: Annotated[Side | None, Query(description="long or short")] = None,
+    ):
+        self.status = Status.active if status == Status.open else status
+        self.from_ = to_utc_naive(from_, "from", False) if from_ is not None else None
+        self.to = to_utc_naive(to, "to", True) if to is not None else None
+        if self.from_ and self.to and self.from_ >= self.to:
+            raise HTTPException(422, "`from` must be before `to`")
+        self.date_by = date_by or (DateBy.closed if self.status == Status.closed else DateBy.opened)
+        self.pair = pair.strip().upper() if pair else None
+        self.side = side
+
+    def where(self) -> tuple[str, list]:
+        clauses, params = [], []
+        if self.status == Status.active:
+            clauses.append("is_open")
+        elif self.status == Status.closed:
+            clauses.append("not is_open")
+        col = "close_date" if self.date_by == DateBy.closed else "open_date"
+        if self.from_:
+            clauses.append(f"{col} >= %s")
+            params.append(self.from_)
+        if self.to:
+            clauses.append(f"{col} < %s")
+            params.append(self.to)
+        if self.pair:
+            if "/" in self.pair:
+                clauses.append("upper(pair) = %s")
+            else:
+                clauses.append("upper(split_part(pair, '/', 1)) = %s")
+            params.append(self.pair)
+        if self.side:
+            clauses.append("is_short" if self.side == Side.short else "not is_short")
+        return (" where " + " and ".join(clauses)) if clauses else "", params
+
+
+# ---------- routes ----------
+
+@app.get("/v1/health", tags=["meta"])
+def health() -> dict:
+    with pool.connection(timeout=5) as conn:
+        conn.execute("select 1")
+    return {"status": "ok", "time": iso(datetime.now(timezone.utc))}
+
+
+@app.get("/v1/trades", tags=["trades"], dependencies=[Auth])
+def list_trades(
+    f: Annotated[Filters, Depends()],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    sort: Annotated[Sort, Query(description="By the `date_by` date; ties broken by id")] = Sort.newest,
+) -> dict:
+    where, params = f.where()
+    col = "close_date" if f.date_by == DateBy.closed else "open_date"
+    direction = "desc" if sort == Sort.newest else "asc"
+    with pool.connection() as conn:
+        total = conn.execute(f"select count(*) as n from trades{where}", params).fetchone()["n"]
+        rows = conn.execute(
+            f"select {TRADE_COLUMNS} from trades{where} "
+            f"order by {col} {direction} nulls first, id {direction} limit %s offset %s",
+            [*params, limit, offset],
+        ).fetchall()
+    prices = bybit_prices() if any(r["is_open"] for r in rows) else {}
+    nxt = offset + len(rows)
+    return {
+        "data": [trade_json(r, prices) for r in rows],
+        "pagination": {"limit": limit, "offset": offset, "total": total, "next_offset": nxt if nxt < total else None},
+    }
+
+
+@app.get("/v1/trades/summary", tags=["trades"], dependencies=[Auth])
+def trades_summary(f: Annotated[Filters, Depends()]) -> dict:
+    where, params = f.where()
+    with pool.connection() as conn:
+        s = conn.execute(
+            f"""select
+                  count(*)                                              as trades,
+                  count(*) filter (where is_open)                       as active,
+                  count(*) filter (where not is_open)                   as closed,
+                  count(*) filter (where not is_open and close_profit_abs > 0)  as wins,
+                  count(*) filter (where not is_open and close_profit_abs <= 0) as losses,
+                  coalesce(sum(close_profit_abs) filter (where not is_open), 0) as profit_abs,
+                  avg(close_profit) filter (where not is_open)          as avg_profit,
+                  max(close_profit) filter (where not is_open)          as best_profit,
+                  min(close_profit) filter (where not is_open)          as worst_profit
+                from trades{where}""",
+            params,
+        ).fetchone()
+    pct = lambda v: round(float(v) * 100, 2) if v is not None else None  # noqa: E731
+    return {
+        "trades": s["trades"],
+        "active": s["active"],
+        "closed": s["closed"],
+        "wins": s["wins"],
+        "losses": s["losses"],
+        "win_rate_pct": round(s["wins"] / s["closed"] * 100, 2) if s["closed"] else None,
+        "profit_abs": round(float(s["profit_abs"]), 4),
+        "avg_profit_pct": pct(s["avg_profit"]),
+        "best_profit_pct": pct(s["best_profit"]),
+        "worst_profit_pct": pct(s["worst_profit"]),
+        "filters": {
+            "status": f.status.value,
+            "from": iso(f.from_),
+            "to": iso(f.to),
+            "date_by": f.date_by.value,
+            "pair": f.pair,
+            "side": f.side.value if f.side else None,
+        },
+    }
+
+
+@app.get("/v1/trades/{trade_id}", tags=["trades"], dependencies=[Auth])
+def get_trade(trade_id: int) -> dict:
+    with pool.connection() as conn:
+        r = conn.execute(f"select {TRADE_COLUMNS} from trades where id = %s", [trade_id]).fetchone()
+        if r is None:
+            raise HTTPException(404, "trade not found")
+        orders = conn.execute(
+            """select id, ft_order_side, order_type, status, side, price, average, amount, filled, cost,
+                      order_date, order_filled_date, ft_order_tag
+               from orders where ft_trade_id = %s order by order_date, id""",
+            [trade_id],
+        ).fetchall()
+    trade = trade_json(r, bybit_prices() if r["is_open"] else {})
+    trade["orders"] = [
+        {
+            "id": o["id"],
+            "purpose": o["ft_order_side"],  # "buy", "sell", or "stoploss" for the exchange stop order
+            "side": o["side"],
+            "type": o["order_type"],
+            "status": o["status"],
+            "price": num(o["price"]),
+            "average": num(o["average"]),
+            "amount": num(o["amount"]),
+            "filled": num(o["filled"]),
+            "cost": num(o["cost"], 4),
+            "created_at": iso(o["order_date"]),
+            "filled_at": iso(o["order_filled_date"]),
+            "tag": o["ft_order_tag"],
+        }
+        for o in orders
+    ]
+    return {"data": trade}
