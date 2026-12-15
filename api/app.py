@@ -11,18 +11,22 @@ Routes (interactive docs at /docs, schema at /openapi.json for client generation
   GET /v1/trades/summary          counts and P&L for the same filters
   GET /v1/trades/{id}             one trade with its orders
   GET /v1/orders                  orders across all trades, filtered and paginated
+  GET /v1/guides                  educational guides (Markdown files in guides/), without their text
+  GET /v1/guides/{slug}           one guide with its Markdown text
 
 Conventions: times are ISO 8601 in UTC with a trailing Z; money is in the stake currency (USDT);
 percentages are plain numbers (1.5 means 1.5%).
 """
 import logging
 import os
+import re
 import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from enum import Enum
+from pathlib import Path
 from typing import Annotated, Any
 
 import psycopg
@@ -40,6 +44,7 @@ log = logging.getLogger("api")
 FREQTRADE_DSN = os.environ["FREQTRADE_DSN"]
 API_TOKEN = os.environ.get("API_TOKEN", "").strip()
 CORS_ORIGINS = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
+GUIDES_DIR = Path(os.environ.get("GUIDES_DIR", "/app/guides"))
 PRICE_TTL = 15  # seconds a Bybit price snapshot is reused for open-trade P&L
 
 if len(API_TOKEN) < 32:
@@ -516,3 +521,98 @@ def list_orders(
         ],
         "pagination": {"limit": limit, "offset": offset, "total": total, "next_offset": nxt if nxt < total else None},
     }
+
+
+# ---------- guides ----------
+# One Markdown file per guide in GUIDES_DIR, named <slug>.md, starting with a front matter block:
+#   ---
+#   title: The Bitcoin halving cycle: four stages explained
+#   topic: bitcoin            (free text; the app groups guides by it)
+#   level: beginner           (beginner | intermediate | advanced)
+#   summary: One or two sentences for the list.
+#   updated: 2026-12-15
+#   featured: true            (optional)
+#   order: 10                 (optional; lower comes first)
+#   ---
+# Files are read on every request, so a new or edited guide is live as soon as it is on the server.
+
+SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,80}$")
+WORDS_PER_MINUTE = 200
+
+
+def read_guide(path: Path) -> dict | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as err:
+        log.warning("guide %s unreadable: %s", path.name, err)
+        return None
+    meta: dict[str, str] = {}
+    body = text
+    if text.startswith("---"):
+        head, sep, rest = text[3:].partition("\n---")
+        if sep:
+            body = rest.lstrip("-").lstrip("\n")
+            for line in head.splitlines():
+                key, colon, value = line.partition(":")
+                if colon and key.strip():
+                    meta[key.strip().lower()] = value.strip().strip('"')
+    if not meta.get("title"):
+        log.warning("guide %s has no title; skipped", path.name)
+        return None
+    try:
+        order = int(meta.get("order", "1000"))
+    except ValueError:
+        order = 1000
+    return {
+        "slug": path.stem,
+        "title": meta["title"],
+        "topic": meta.get("topic") or None,
+        "level": (meta.get("level") or "").lower() or None,
+        "summary": meta.get("summary") or None,
+        "updated_at": meta.get("updated") or None,
+        "featured": meta.get("featured", "").lower() in ("true", "yes", "1"),
+        "order": order,
+        "read_minutes": max(1, round(len(body.split()) / WORDS_PER_MINUTE)),
+        "body_markdown": body.strip() + "\n",
+    }
+
+
+def all_guides() -> list[dict]:
+    if not GUIDES_DIR.is_dir():
+        return []
+    guides = [g for p in GUIDES_DIR.glob("*.md") if SLUG.match(p.stem) and (g := read_guide(p))]
+    guides.sort(key=lambda g: (not g["featured"], g["order"], g["title"].lower()))
+    return guides
+
+
+def guide_summary(g: dict) -> dict:
+    return {k: v for k, v in g.items() if k not in ("body_markdown", "order")}
+
+
+@app.get("/v1/guides", tags=["guides"], dependencies=[Auth])
+def list_guides(
+    topic: Annotated[str | None, Query(max_length=40, description="Only this topic, case-insensitive")] = None,
+    q: Annotated[str | None, Query(max_length=80, description="Search in title and summary")] = None,
+) -> dict:
+    """All guides, featured first, without their text. Topics lists every topic for filter chips."""
+    guides = all_guides()
+    topics = sorted({g["topic"] for g in guides if g["topic"]}, key=str.lower)
+    if topic:
+        guides = [g for g in guides if (g["topic"] or "").lower() == topic.strip().lower()]
+    if q:
+        needle = q.strip().lower()
+        guides = [g for g in guides if needle in g["title"].lower() or needle in (g["summary"] or "").lower()]
+    return {"data": [guide_summary(g) for g in guides], "topics": topics}
+
+
+@app.get("/v1/guides/{slug}", tags=["guides"], dependencies=[Auth])
+def get_guide(slug: str) -> dict:
+    if not SLUG.match(slug):
+        raise HTTPException(404, "guide not found")
+    path = GUIDES_DIR / f"{slug}.md"
+    g = read_guide(path) if path.is_file() else None
+    if g is None:
+        raise HTTPException(404, "guide not found")
+    data = guide_summary(g)
+    data["body_markdown"] = g["body_markdown"]
+    return {"data": data}
