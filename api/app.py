@@ -10,6 +10,7 @@ Routes (interactive docs at /docs, schema at /openapi.json for client generation
   GET /v1/trades                  list, filtered and paginated
   GET /v1/trades/summary          counts and P&L for the same filters
   GET /v1/trades/{id}             one trade with its orders
+  GET /v1/orders                  orders across all trades, filtered and paginated
 
 Conventions: times are ISO 8601 in UTC with a trailing Z; money is in the stake currency (USDT);
 percentages are plain numbers (1.5 means 1.5%).
@@ -369,6 +370,30 @@ def trades_summary(f: Annotated[Filters, Depends()]) -> dict:
     }
 
 
+ORDER_COLUMNS = """
+  o.id, o.ft_trade_id, o.ft_order_side, o.order_type, o.status, o.side, o.price, o.average, o.amount,
+  o.filled, o.cost, o.order_date, o.order_filled_date, o.ft_order_tag
+"""
+
+
+def order_json(o: dict) -> dict:
+    return {
+        "id": o["id"],
+        "purpose": o["ft_order_side"],  # "buy", "sell", or "stoploss" for the exchange stop order
+        "side": o["side"],
+        "type": o["order_type"],
+        "status": o["status"],
+        "price": num(o["price"]),
+        "average": num(o["average"]),
+        "amount": num(o["amount"]),
+        "filled": num(o["filled"]),
+        "cost": num(o["cost"], 4),
+        "created_at": iso(o["order_date"]),
+        "filled_at": iso(o["order_filled_date"]),
+        "tag": o["ft_order_tag"],
+    }
+
+
 @app.get("/v1/trades/{trade_id}", tags=["trades"], dependencies=[Auth])
 def get_trade(trade_id: int) -> dict:
     with pool.connection() as conn:
@@ -376,28 +401,118 @@ def get_trade(trade_id: int) -> dict:
         if r is None:
             raise HTTPException(404, "trade not found")
         orders = conn.execute(
-            """select id, ft_order_side, order_type, status, side, price, average, amount, filled, cost,
-                      order_date, order_filled_date, ft_order_tag
-               from orders where ft_trade_id = %s order by order_date, id""",
+            f"select {ORDER_COLUMNS} from orders o where o.ft_trade_id = %s order by o.order_date, o.id",
             [trade_id],
         ).fetchall()
     trade = trade_json(r, bybit_prices() if r["is_open"] else {})
-    trade["orders"] = [
-        {
-            "id": o["id"],
-            "purpose": o["ft_order_side"],  # "buy", "sell", or "stoploss" for the exchange stop order
-            "side": o["side"],
-            "type": o["order_type"],
-            "status": o["status"],
-            "price": num(o["price"]),
-            "average": num(o["average"]),
-            "amount": num(o["amount"]),
-            "filled": num(o["filled"]),
-            "cost": num(o["cost"], 4),
-            "created_at": iso(o["order_date"]),
-            "filled_at": iso(o["order_filled_date"]),
-            "tag": o["ft_order_tag"],
-        }
-        for o in orders
-    ]
+    trade["orders"] = [order_json(o) for o in orders]
     return {"data": trade}
+
+
+# ---------- orders ----------
+
+class OrderStatus(str, Enum):
+    open = "open"          # still on the exchange: pending entries, exits and stop losses
+    filled = "filled"      # done; includes orders filled in part and then closed
+    canceled = "canceled"  # canceled, expired or rejected without a fill
+    all = "all"
+
+
+class Purpose(str, Enum):
+    buy = "buy"
+    sell = "sell"
+    stoploss = "stoploss"
+
+
+CANCELED = ("canceled", "cancelled", "expired", "rejected")
+
+
+class OrderFilters:
+    def __init__(
+        self,
+        status: Annotated[OrderStatus, Query(description="open, filled, canceled or all")] = OrderStatus.all,
+        purpose: Annotated[Purpose | None, Query(
+            description="buy (entry or add), sell (exit or partial exit) or stoploss")] = None,
+        trade_id: Annotated[int | None, Query(description="Only the orders of this trade")] = None,
+        from_: Annotated[str | None, Query(
+            alias="from", description="Created at or after. ISO date (2026-12-01) or datetime (2026-12-01T08:00:00Z)")] = None,
+        to: Annotated[str | None, Query(
+            description="Created before. A date includes that whole day; a datetime is exclusive")] = None,
+        pair: Annotated[str | None, Query(
+            max_length=40, description="Coin (BTC) or full pair (BTC/USDT:USDT), case-insensitive")] = None,
+        side: Annotated[Side | None, Query(description="Side of the trade the order belongs to: long or short")] = None,
+    ):
+        self.status = status
+        self.purpose = purpose
+        self.trade_id = trade_id
+        self.from_ = to_utc_naive(from_, "from", False) if from_ is not None else None
+        self.to = to_utc_naive(to, "to", True) if to is not None else None
+        if self.from_ and self.to and self.from_ >= self.to:
+            raise HTTPException(422, "`from` must be before `to`")
+        self.pair = pair.strip().upper() if pair else None
+        self.side = side
+
+    def where(self) -> tuple[str, list]:
+        clauses, params = [], []
+        if self.status == OrderStatus.open:
+            clauses.append("o.ft_is_open")
+        elif self.status == OrderStatus.filled:
+            clauses.append("not o.ft_is_open and coalesce(o.filled, 0) > 0")
+        elif self.status == OrderStatus.canceled:
+            clauses.append("not o.ft_is_open and coalesce(o.filled, 0) = 0 and lower(o.status) = any(%s)")
+            params.append(list(CANCELED))
+        if self.purpose:
+            clauses.append("o.ft_order_side = %s")
+            params.append(self.purpose.value)
+        if self.trade_id is not None:
+            clauses.append("o.ft_trade_id = %s")
+            params.append(self.trade_id)
+        if self.from_:
+            clauses.append("o.order_date >= %s")
+            params.append(self.from_)
+        if self.to:
+            clauses.append("o.order_date < %s")
+            params.append(self.to)
+        if self.pair:
+            if "/" in self.pair:
+                clauses.append("upper(t.pair) = %s")
+            else:
+                clauses.append("upper(split_part(t.pair, '/', 1)) = %s")
+            params.append(self.pair)
+        if self.side:
+            clauses.append("t.is_short" if self.side == Side.short else "not t.is_short")
+        return (" where " + " and ".join(clauses)) if clauses else "", params
+
+
+@app.get("/v1/orders", tags=["orders"], dependencies=[Auth])
+def list_orders(
+    f: Annotated[OrderFilters, Depends()],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    sort: Annotated[Sort, Query(description="By creation time; ties broken by id")] = Sort.newest,
+) -> dict:
+    """Orders across all trades. Each carries its trade's id, pair, side and leverage."""
+    where, params = f.where()
+    direction = "desc" if sort == Sort.newest else "asc"
+    source = "from orders o join trades t on t.id = o.ft_trade_id"
+    with pool.connection() as conn:
+        total = conn.execute(f"select count(*) as n {source}{where}", params).fetchone()["n"]
+        rows = conn.execute(
+            f"select {ORDER_COLUMNS}, t.pair, t.is_short, t.leverage {source}{where} "
+            f"order by o.order_date {direction} nulls first, o.id {direction} limit %s offset %s",
+            [*params, limit, offset],
+        ).fetchall()
+    nxt = offset + len(rows)
+    return {
+        "data": [
+            {
+                **order_json(r),
+                "trade_id": r["ft_trade_id"],
+                "pair": r["pair"],
+                "trade_side": "short" if r["is_short"] else "long",
+                "leverage": num(r["leverage"]) or 1.0,
+            }
+            for r in rows
+        ],
+        "pagination": {"limit": limit, "offset": offset, "total": total, "next_offset": nxt if nxt < total else None},
+    }
