@@ -51,6 +51,7 @@ don't need it.
 | `GET /v1/trades` | trades, newest first, with `pagination.total` and `next_offset` |
 | `GET /v1/trades/summary` | counts, win rate, P&L for the same filters |
 | `GET /v1/trades/{id}` | one trade with its orders |
+| `GET /v1/orders` | orders across all trades, newest first, each with its trade's `trade_id`, `pair`, `trade_side`, `leverage` |
 | `GET /v1/health` | `{"status":"ok"}` when the database answers (no token) |
 | `GET /docs`, `/openapi.json` | interactive docs and the schema (generate the Kotlin client from it) |
 
@@ -61,6 +62,13 @@ Filters for `/v1/trades` and `/v1/trades/summary`:
 - `date_by` = `opened` or `closed`: which date the range applies to. Default `closed` for `status=closed`, else `opened`.
 - `pair` = `BTC` or `BTC/USDT:USDT`; `side` = `long` or `short`
 - `limit` (1-200, default 50), `offset`, `sort` = `newest` or `oldest` (list only)
+
+Filters for `/v1/orders`:
+
+- `status` = `open` (still on the exchange), `filled`, `canceled` (canceled, expired or rejected without a fill) or `all` (default)
+- `purpose` = `buy`, `sell` or `stoploss`; `trade_id` = one trade's orders
+- `from`, `to` = on the order's creation time, same format as above
+- `pair`, `side` (of the trade), `limit`, `offset`, `sort` as for `/v1/trades`
 
 ```bash
 TOKEN=$(grep ^API_TOKEN= .env | cut -d= -f2)
