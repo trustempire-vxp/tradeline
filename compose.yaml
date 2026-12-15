@@ -151,6 +151,8 @@ services:
       FREQTRADE_DSN: postgresql://reporter:${PG_REPORTER_PASSWORD}@postgres:5432/freqtrade
       API_TOKEN: ${API_TOKEN}
       CORS_ORIGINS: ${API_CORS_ORIGINS:-}
+    volumes:
+      - ./guides:/app/guides:ro   # Markdown guides; edits are live without a rebuild
     ports:
       - "127.0.0.1:8082:8000"   # read-only trades API for the app, reached only through the tunnel
     healthcheck:

@@ -51,6 +51,7 @@ don't need it.
 | `GET /v1/trades` | trades, newest first, with `pagination.total` and `next_offset` |
 | `GET /v1/trades/summary` | counts, win rate, P&L for the same filters |
 | `GET /v1/trades/{id}` | one trade with its orders |
+| `GET /v1/guides`, `/v1/guides/{slug}` | educational guides from the Markdown files in `guides/` (see `guides/README.md`) |
 | `GET /v1/orders` | orders across all trades, newest first, each with its trade's `trade_id`, `pair`, `trade_side`, `leverage` |
 | `GET /v1/health` | `{"status":"ok"}` when the database answers (no token) |
 | `GET /docs`, `/openapi.json` | interactive docs and the schema (generate the Kotlin client from it) |
