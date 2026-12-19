@@ -13,7 +13,7 @@ switch, a multi-source news collector, a veto-only AI analyst (Claude), and n8n 
 > (2.5x daily ATR, trailing after 3 ATR profit). Each trade risks ~1% of the account. 4h candles, 1x leverage.
 > Backtest it (below) and keep it on demo before real money.
 > An alternative, `TradelineNNFX.py` (No Nonsense Forex style: Kijun baseline, Aroon, DI, ADX, exit; daily
-> candles; half off at +1 ATR), inherits all safety checks; test it with `STRATEGY=TradelineNNFX bin/backtest`.
+> candles; half off at +1 ATR, the rest at +2 ATR), inherits all safety checks; test it with `STRATEGY=TradelineNNFX bin/backtest`.
 > Keep `confirm_trade_entry`, `bot_loop_start` and `custom_exit`'s event exit: they are the safety checks.
 
 ## What runs
