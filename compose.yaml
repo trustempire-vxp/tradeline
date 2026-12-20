@@ -1,4 +1,5 @@
-# Tradeline stack for a Hetzner CAX11 (ARM64, 4 GB).
+# Tradeline stack for a Hetzner CAX11 (ARM64, 4 GB). With two bots at 700 MB per Freqtrade the limits add up to
+# 3,996 MB, leaving almost nothing for the host: watch docker stats and the kernel log for OOM kills.
 # cloudflared runs on the HOST as a systemd service (see build checklist, Phase 4),
 # so nothing here publishes a port except on 127.0.0.1 for the tunnel.
 
@@ -7,6 +8,22 @@ x-common: &common
   logging:
     driver: local
     options: { max-size: "20m", max-file: "5" }
+
+x-freqtrade: &freqtrade
+  <<: *common
+  build:
+    context: ./freqtrade
+    args: { FREQTRADE_VERSION: "${FREQTRADE_VERSION}" }
+  depends_on: { postgres: { condition: service_healthy } }
+  volumes:
+    - ./freqtrade/user_data:/freqtrade/user_data
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/api/v1/ping',timeout=5)"]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+    start_period: 60s
+  mem_limit: ${FT_MEM_LIMIT:-700m}
 
 services:
   postgres:
@@ -33,32 +50,41 @@ services:
       retries: 10
     mem_limit: 640m
 
+  # One Freqtrade per bot in control.bots (db/init/migrations). Each has its own database, config overlay,
+  # secrets (its own Bybit sub-account and Telegram bot), log file and FreqUI port, and obeys its own kill
+  # switch (TRADELINE_BOT = its slug). 700 MB each (FT_MEM_LIMIT in .env); raise it after moving to a
+  # bigger server.
   freqtrade:
-    <<: *common
-    build:
-      context: ./freqtrade
-      args: { FREQTRADE_VERSION: "${FREQTRADE_VERSION}" }
-    depends_on: { postgres: { condition: service_healthy } }
-    volumes:
-      - ./freqtrade/user_data:/freqtrade/user_data
+    <<: *freqtrade
     environment:
       PG_GUARD_DSN: postgresql://guard:${PG_GUARD_PASSWORD}@postgres:5432/trading
+      TRADELINE_BOT: momentum
     command: >
       trade
       --config user_data/config.json
       --config user_data/secrets.json
-      --strategy ${FT_STRATEGY:-TradelineStrategy}
-      --logfile user_data/logs/freqtrade.log
+      --strategy TradelineStrategy
+      --logfile user_data/logs/freqtrade-momentum.log
       --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade
     ports:
       - "127.0.0.1:8080:8080"   # FreqUI / REST API, reached only through the tunnel
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/api/v1/ping',timeout=5)"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 60s
-    mem_limit: 1200m
+
+  freqtrade-nnfx:
+    <<: *freqtrade
+    environment:
+      PG_GUARD_DSN: postgresql://guard:${PG_GUARD_PASSWORD}@postgres:5432/trading
+      TRADELINE_BOT: nnfx
+    # Not the main secrets.json: that one holds momentum's Bybit key and Telegram token.
+    command: >
+      trade
+      --config user_data/config.json
+      --config user_data/bots/nnfx/config.json
+      --config user_data/bots/nnfx/secrets.json
+      --strategy TradelineNNFX
+      --logfile user_data/logs/freqtrade-nnfx.log
+      --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade_nnfx
+    ports:
+      - "127.0.0.1:8083:8080"   # its FreqUI / REST API, reached only through the tunnel
 
   watchdog:
     <<: *common
@@ -66,8 +92,9 @@ services:
     depends_on: { postgres: { condition: service_healthy } }
     environment:
       TRADING_DSN: postgresql://watchdog:${PG_WATCHDOG_PASSWORD}@postgres:5432/trading
+      # Credentials for every bot's Freqtrade database; each bot's database name comes from control.bots.
       FREQTRADE_DSN: postgresql://watchdog:${PG_WATCHDOG_PASSWORD}@postgres:5432/freqtrade
-      FREQTRADE_LOG: /logs/freqtrade.log
+      FREQTRADE_LOG_DIR: /logs   # freqtrade-<slug>.log per bot
       TELEGRAM_TOKEN: ${TELEGRAM_TOKEN}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID}
       HC_SERVER_URL: ${HC_SERVER_URL}

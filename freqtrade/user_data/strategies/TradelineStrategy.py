@@ -14,7 +14,7 @@ held days to weeks. Each position risks ~1% of the account at its stop (2.5x dai
 the stop trails at 3 ATR once the trade is 3 ATR in profit. Leverage 1x, stop held on Bybit.
 
 Safety parts are unchanged:
-  - confirm_trade_entry(): kill switch, watchdog liveness, AI vetoes, event blackouts (fails closed),
+  - confirm_trade_entry(): this bot's kill switch (TRADELINE_BOT), watchdog liveness, AI vetoes, event blackouts (fails closed),
     real-money guard (live without demo_trading is blocked unless TRADELINE_ALLOW_REAL_MONEY=yes)
   - bot_loop_start(): price guard for sudden moves (15% in 5 min) (BTC/ETH: all coins; other coins: that coin only)
   - protections: CooldownPeriod, StoplossGuard, MaxDrawdown (same durations as before, in minutes)
@@ -45,8 +45,11 @@ GUARD_SQL = """
                  where v.pair in (%(pair)s, '*') and v.expires_at > now()),
          exists (select 1 from news.blackouts b
                  where now() between b.starts_at and b.ends_at)
-  from control.bot_state s where s.id = 1
+  from control.bot_state s where s.bot = %(bot)s
 """
+# Which kill switch this Freqtrade obeys: its slug in control.bots, set per service in compose.yaml.
+# Unset or unknown means no row, which blocks every entry.
+BOT = os.environ.get("TRADELINE_BOT", "")
 
 # Events for which open trades are closed beforehand, if EXIT_BEFORE_EVENTS is on.
 EXIT_EVENT_SQL = """
@@ -339,11 +342,12 @@ class TradelineStrategy(IStrategy):
         try:
             with psycopg.connect(os.environ["PG_GUARD_DSN"], connect_timeout=2) as conn:
                 conn.execute("set statement_timeout = 1000")
-                row = conn.execute(GUARD_SQL, {"pair": pair}).fetchone()
+                row = conn.execute(GUARD_SQL, {"pair": pair, "bot": BOT}).fetchone()
         except Exception as err:
             logger.warning(f"guard check failed, blocking {pair}: {err}")
             return False                      # database down or slow: no trade
         if row is None:
+            logger.warning(f"entry blocked on {pair}: no kill-switch row for bot '{BOT}' (TRADELINE_BOT)")
             return False                      # missing row counts as killed
         killed, watchdog_alive, vetoed, blackout = row
         if killed is not False or not watchdog_alive or vetoed or blackout:

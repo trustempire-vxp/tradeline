@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Applies the schema changes in db/init/migrations/ that this server's database doesn't have yet, in file
+# order, each in one transaction. Applied versions are recorded in control.schema_migrations, so running it
+# again does nothing. Then it sets up any bot in control.bots that is new (db/init/02-bots.sh: its Freqtrade
+# database and kill-switch row). A fresh install gets both from db/init; run this after a git pull.
+#   bin/migrate            apply what is pending
+#   bin/migrate --status   list applied and pending migrations
+source "$(dirname "$0")/_lib.sh"
+status=false
+case "${1:-}" in
+  "") ;;
+  --status) status=true ;;
+  *) sed -n '2,6p' "$0"; exit 1 ;;
+esac
+
+psql_trading -q -c "create table if not exists control.schema_migrations (
+  version text primary key, applied_at timestamptz not null default now())"
+applied=$(psql_trading -tA -c "select version from control.schema_migrations")
+
+pending=0
+for f in db/init/migrations/*.sql; do
+  [ -e "$f" ] || continue
+  v=$(basename "$f" .sql)
+  if grep -qxF "$v" <<<"$applied"; then
+    $status && echo "applied  $v"
+    continue
+  fi
+  pending=$((pending + 1))
+  if $status; then echo "pending  $v"; continue; fi
+  echo "applying $v"
+  # The postgres container sees db/init at /docker-entrypoint-initdb.d (compose.yaml).
+  psql_trading -1 -q -f "/docker-entrypoint-initdb.d/migrations/$v.sql" \
+    -c "insert into control.schema_migrations (version) values ('$v')"
+done
+
+if ! $status; then
+  # Not a transaction: CREATE DATABASE can't run in one. The script only adds what is missing.
+  docker compose exec -T postgres sh /docker-entrypoint-initdb.d/02-bots.sh
+fi
+
+if $status; then
+  if [ "$pending" -eq 0 ]; then echo "Up to date."; else echo "$pending pending: run bin/migrate"; fi
+elif [ "$pending" -eq 0 ]; then
+  echo "Nothing to apply: the database is up to date."
+else
+  echo "Applied $pending migration(s). Now rebuild everything that reads the database: docker compose up -d --build"
+fi
