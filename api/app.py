@@ -1,22 +1,27 @@
 """
 Tradeline API: read-only JSON over HTTP for the mobile/web app.
 
-Reads Freqtrade's own `trades` and `orders` tables (database `freqtrade`) and the news collector's
-tables (database `trading`, schema `news`) with the read-only `reporter` role. It cannot place,
-change or close a trade. Every route except /v1/health and /v1/news/* needs
-`Authorization: Bearer <API_TOKEN>`.
+Reads each bot's Freqtrade `trades` and `orders` tables (one database per bot, listed in
+control.bots), the news collector's tables and the bot registry (database `trading`) with the read-only
+`reporter` role. It cannot place, change or close a trade. Every route except /v1/health and
+/v1/news/* needs `Authorization: Bearer <API_TOKEN>`.
 
 Routes (interactive docs at /docs, schema at /openapi.json for client generation):
   GET /v1/health                  no auth; 200 when the database answers
-  GET /v1/trades                  list, filtered and paginated
-  GET /v1/trades/summary          counts and P&L for the same filters
-  GET /v1/trades/{id}             one trade with its orders
-  GET /v1/orders                  orders across all trades, filtered and paginated
+  GET /v1/bots                    the trading bots: strategy, description, live or demo, teaser numbers
+  GET /v1/bots/{slug}/trades              one bot's trades, filtered and paginated
+  GET /v1/bots/{slug}/trades/summary      counts and P&L for the same filters
+  GET /v1/bots/{slug}/trades/{id}         one trade with its orders
+  GET /v1/bots/{slug}/orders              the bot's orders across all its trades, filtered and paginated
   GET /v1/guides                  educational guides (Markdown files in guides/), without their text
   GET /v1/guides/{slug}           one guide with its Markdown text
   GET /v1/news/stories            no auth; market stories, newest first, filtered and paginated
   GET /v1/news/stories/{id}       no auth; one story with its source articles
   GET /v1/news/events             no auth; economic calendar for a date range, with no-entry blackouts
+
+Old paths, first bot only (`momentum`, database `freqtrade`): the same as /v1/bots/momentum/...; removed once
+the app uses /v1/bots/{slug}:
+  GET /v1/trades, /v1/trades/summary, /v1/trades/{id}, /v1/orders
 
 Conventions: times are ISO 8601 in UTC with a trailing Z; money is in the stake currency (USDT);
 percentages are plain numbers (1.5 means 1.5%).
@@ -40,27 +45,32 @@ from fastapi import Path as PathParam
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("api")
 
-FREQTRADE_DSN = os.environ["FREQTRADE_DSN"]
-TRADING_DSN = os.environ.get("TRADING_DSN", "").strip()  # news tables; /v1/news/* answer 503 without it
+FREQTRADE_DSN = os.environ["FREQTRADE_DSN"]  # the first bot's database; other bots differ only in dbname
+TRADING_DSN = os.environ.get("TRADING_DSN", "").strip()  # news + bot registry; /v1/news/* and /v1/bots* need it
 API_TOKEN = os.environ.get("API_TOKEN", "").strip()
 CORS_ORIGINS = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
 GUIDES_DIR = Path(os.environ.get("GUIDES_DIR", "/app/guides"))
 PRICE_TTL = 15  # seconds a Bybit price snapshot is reused for open-trade P&L
+REGISTRY_TTL = 30  # seconds the bot list from control.bots is reused
+STATS_TTL = 60  # seconds a bot's teaser numbers are reused
 
 if len(API_TOKEN) < 32:
     raise SystemExit("API_TOKEN is missing or shorter than 32 characters; run bin/gen-secrets")
+
 
 def read_only_pool(dsn: str) -> ConnectionPool:
     return ConnectionPool(
         dsn,
         min_size=1,
         max_size=4,
+        timeout=10,  # seconds a request waits for a connection before it fails with 503
         open=False,
         kwargs={
             "connect_timeout": 5,
@@ -71,19 +81,37 @@ def read_only_pool(dsn: str) -> ConnectionPool:
     )
 
 
-pool = read_only_pool(FREQTRADE_DSN)
-news_pool = read_only_pool(TRADING_DSN) if TRADING_DSN else None
+pool = read_only_pool(FREQTRADE_DSN)  # also serves the original single-bot routes (/v1/trades*, /v1/orders)
+trading_pool = read_only_pool(TRADING_DSN) if TRADING_DSN else None
+DEFAULT_DB = conninfo_to_dict(FREQTRADE_DSN).get("dbname")
+_bot_pools: dict[str, ConnectionPool] = {}
+_bot_pools_lock = threading.Lock()
+
+
+def bot_pool(db: str) -> ConnectionPool:
+    """Read-only pool for one bot's Freqtrade database, created on first use. Same user and host as FREQTRADE_DSN."""
+    if db == DEFAULT_DB:
+        return pool
+    with _bot_pools_lock:
+        p = _bot_pools.get(db)
+        if p is None:
+            p = read_only_pool(make_conninfo(FREQTRADE_DSN, dbname=db))
+            p.open(wait=False)
+            _bot_pools[db] = p
+        return p
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     pool.open(wait=False)
-    if news_pool:
-        news_pool.open(wait=False)
+    if trading_pool:
+        trading_pool.open(wait=False)
     yield
     pool.close()
-    if news_pool:
-        news_pool.close()
+    if trading_pool:
+        trading_pool.close()
+    for p in _bot_pools.values():
+        p.close()
 
 
 app = FastAPI(title="Tradeline API", version="1.0.0", lifespan=lifespan)
@@ -324,17 +352,14 @@ def health() -> dict:
     return {"status": "ok", "time": iso(datetime.now(timezone.utc))}
 
 
-@app.get("/v1/trades", tags=["trades"], dependencies=[Auth])
-def list_trades(
-    f: Annotated[Filters, Depends()],
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
-    sort: Annotated[Sort, Query(description="By the `date_by` date; ties broken by id")] = Sort.newest,
-) -> dict:
+# Helpers that answer for one bot's database. The routes at the end of this section call them for the
+# first bot (original paths) or for the bot named in /v1/bots/{slug}/...
+
+def trades_page(db: ConnectionPool, f: Filters, limit: int, offset: int, sort: Sort) -> dict:
     where, params = f.where()
     col = "close_date" if f.date_by == DateBy.closed else "open_date"
     direction = "desc" if sort == Sort.newest else "asc"
-    with pool.connection() as conn:
+    with db.connection() as conn:
         total = conn.execute(f"select count(*) as n from trades{where}", params).fetchone()["n"]
         rows = conn.execute(
             f"select {TRADE_COLUMNS} from trades{where} "
@@ -349,10 +374,9 @@ def list_trades(
     }
 
 
-@app.get("/v1/trades/summary", tags=["trades"], dependencies=[Auth])
-def trades_summary(f: Annotated[Filters, Depends()]) -> dict:
+def trades_summary(db: ConnectionPool, f: Filters) -> dict:
     where, params = f.where()
-    with pool.connection() as conn:
+    with db.connection() as conn:
         s = conn.execute(
             f"""select
                   count(*)                                              as trades,
@@ -414,9 +438,8 @@ def order_json(o: dict) -> dict:
     }
 
 
-@app.get("/v1/trades/{trade_id}", tags=["trades"], dependencies=[Auth])
-def get_trade(trade_id: int) -> dict:
-    with pool.connection() as conn:
+def trade_detail(db: ConnectionPool, trade_id: int) -> dict:
+    with db.connection() as conn:
         r = conn.execute(f"select {TRADE_COLUMNS} from trades where id = %s", [trade_id]).fetchone()
         if r is None:
             raise HTTPException(404, "trade not found")
@@ -504,18 +527,12 @@ class OrderFilters:
         return (" where " + " and ".join(clauses)) if clauses else "", params
 
 
-@app.get("/v1/orders", tags=["orders"], dependencies=[Auth])
-def list_orders(
-    f: Annotated[OrderFilters, Depends()],
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
-    sort: Annotated[Sort, Query(description="By creation time; ties broken by id")] = Sort.newest,
-) -> dict:
+def orders_page(db: ConnectionPool, f: OrderFilters, limit: int, offset: int, sort: Sort) -> dict:
     """Orders across all trades. Each carries its trade's id, pair, side and leverage."""
     where, params = f.where()
     direction = "desc" if sort == Sort.newest else "asc"
     source = "from orders o join trades t on t.id = o.ft_trade_id"
-    with pool.connection() as conn:
+    with db.connection() as conn:
         total = conn.execute(f"select count(*) as n {source}{where}", params).fetchone()["n"]
         rows = conn.execute(
             f"select {ORDER_COLUMNS}, t.pair, t.is_short, t.leverage {source}{where} "
@@ -536,6 +553,170 @@ def list_orders(
         ],
         "pagination": {"limit": limit, "offset": offset, "total": total, "next_offset": nxt if nxt < total else None},
     }
+
+
+# ---------- bots ----------
+# One row per trading bot in control.bots (trading db, written by db/init/migrations). Each bot runs its own
+# Freqtrade with its own database (`freqtrade_db`); the API reads it with the same read-only role.
+
+BOT_SLUG = r"^[a-z][a-z0-9-]{1,30}$"
+BOT_COLUMNS = "slug, name, strategy, summary, description, risk_note, freqtrade_db, exchange, live, public, sort"
+_registry: dict[str, dict] = {}
+_registry_at = 0.0
+_registry_lock = threading.Lock()
+
+
+def registry() -> dict[str, dict]:
+    """All bots by slug, in list order (sort, slug), cached for REGISTRY_TTL seconds."""
+    global _registry, _registry_at
+    with _registry_lock:
+        if _registry_at and time.monotonic() - _registry_at < REGISTRY_TTL:
+            return _registry
+        if trading_pool is None:
+            raise HTTPException(503, "the bot registry is not configured on this server (TRADING_DSN)")
+        try:
+            with trading_pool.connection() as conn:
+                rows = conn.execute(f"select {BOT_COLUMNS} from control.bots order by sort, slug").fetchall()
+        except psycopg.errors.UndefinedTable:
+            raise HTTPException(503, "the bot registry does not exist yet; run bin/migrate on the server")
+        _registry = {r["slug"]: r for r in rows}
+        _registry_at = time.monotonic()
+        return _registry
+
+
+def bot_db(slug: Annotated[str, PathParam(pattern=BOT_SLUG, description="Bot id from /v1/bots, e.g. momentum")],
+           ) -> ConnectionPool:
+    bot = registry().get(slug)
+    if bot is None or not bot["public"]:
+        raise HTTPException(404, "bot not found")
+    return bot_pool(bot["freqtrade_db"])
+
+
+BotDb = Annotated[ConnectionPool, Depends(bot_db)]
+
+
+_stats: dict[str, tuple[float, dict | None]] = {}
+
+
+def bot_stats(bot: dict) -> dict | None:
+    """Teaser numbers for the bot list: rates and counts only, no amounts. None if the bot's database
+    can't answer (Freqtrade not started yet, database missing or down). Cached for STATS_TTL seconds,
+    failures too, so one unreachable bot doesn't slow every list request."""
+    cached = _stats.get(bot["slug"])
+    if cached and time.monotonic() - cached[0] < STATS_TTL:
+        return cached[1]
+    stats = read_bot_stats(bot)
+    _stats[bot["slug"]] = (time.monotonic(), stats)
+    return stats
+
+
+def read_bot_stats(bot: dict) -> dict | None:
+    try:
+        with bot_pool(bot["freqtrade_db"]).connection(timeout=5) as conn:
+            s = conn.execute(
+                """select count(*) filter (where not is_open)                          as closed,
+                          count(*) filter (where not is_open and close_profit_abs > 0) as wins,
+                          avg(close_profit) filter (where not is_open)                 as avg_profit,
+                          count(*) filter (where is_open)                              as active,
+                          min(open_date)                                               as first_trade_at
+                   from trades""",
+            ).fetchone()
+    except psycopg.Error as err:
+        log.warning("stats for bot %s unavailable: %s", bot["slug"], err)
+        return None
+    return {
+        "closed_trades": s["closed"],
+        "win_rate_pct": round(s["wins"] / s["closed"] * 100, 2) if s["closed"] else None,
+        "avg_profit_pct": round(float(s["avg_profit"]) * 100, 2) if s["avg_profit"] is not None else None,
+        "active_trades": s["active"],
+        "first_trade_at": iso(s["first_trade_at"]),
+    }
+
+
+@app.get("/v1/bots", tags=["bots"], dependencies=[Auth])
+def list_bots() -> dict:
+    """Every listed bot with its strategy description and teaser numbers. `live` false means the bot trades
+    with demo money (Freqtrade dry run). `stats` is null while the bot has no database to read."""
+    return {
+        "data": [
+            {
+                "slug": b["slug"],
+                "name": b["name"],
+                "strategy": b["strategy"],
+                "summary": b["summary"],
+                "description": b["description"],
+                "risk_note": b["risk_note"],
+                "exchange": b["exchange"],
+                "live": b["live"],
+                "stats": bot_stats(b),
+            }
+            for b in registry().values()
+            if b["public"]
+        ],
+    }
+
+
+# ---------- trade and order routes ----------
+# /v1/bots/{slug}/... serve any listed bot. The original paths (/v1/trades*, /v1/orders) serve the first bot,
+# whose database is FREQTRADE_DSN's, and stay until every app build uses the per-bot paths.
+
+Limit = Annotated[int, Query(ge=1, le=200)]
+Offset = Annotated[int, Query(ge=0)]
+TradeSort = Annotated[Sort, Query(description="By the `date_by` date; ties broken by id")]
+OrderSort = Annotated[Sort, Query(description="By creation time; ties broken by id")]
+TradeId = Annotated[int, PathParam(ge=1, le=2_147_483_647)]
+
+
+@app.get("/v1/bots/{slug}/trades", tags=["bots"], dependencies=[Auth])
+def list_bot_trades(db: BotDb, f: Annotated[Filters, Depends()], limit: Limit = 50, offset: Offset = 0,
+                    sort: TradeSort = Sort.newest) -> dict:
+    """One bot's trades, filtered and paginated."""
+    return trades_page(db, f, limit, offset, sort)
+
+
+@app.get("/v1/bots/{slug}/trades/summary", tags=["bots"], dependencies=[Auth])
+def bot_trades_summary(db: BotDb, f: Annotated[Filters, Depends()]) -> dict:
+    """Counts and P&L of one bot's trades for the same filters as its list."""
+    return trades_summary(db, f)
+
+
+@app.get("/v1/bots/{slug}/trades/{trade_id}", tags=["bots"], dependencies=[Auth])
+def get_bot_trade(db: BotDb, trade_id: TradeId) -> dict:
+    """One trade of the bot, with its orders."""
+    return trade_detail(db, trade_id)
+
+
+@app.get("/v1/bots/{slug}/orders", tags=["bots"], dependencies=[Auth])
+def list_bot_orders(db: BotDb, f: Annotated[OrderFilters, Depends()], limit: Limit = 50, offset: Offset = 0,
+                    sort: OrderSort = Sort.newest) -> dict:
+    """One bot's orders across all its trades, filtered and paginated."""
+    return orders_page(db, f, limit, offset, sort)
+
+
+@app.get("/v1/trades", tags=["trades"], dependencies=[Auth])
+def list_trades(f: Annotated[Filters, Depends()], limit: Limit = 50, offset: Offset = 0,
+                sort: TradeSort = Sort.newest) -> dict:
+    """The first bot's trades; same as /v1/bots/{slug}/trades for it."""
+    return trades_page(pool, f, limit, offset, sort)
+
+
+@app.get("/v1/trades/summary", tags=["trades"], dependencies=[Auth])
+def first_bot_trades_summary(f: Annotated[Filters, Depends()]) -> dict:
+    """The first bot's summary; same as /v1/bots/{slug}/trades/summary for it."""
+    return trades_summary(pool, f)
+
+
+@app.get("/v1/trades/{trade_id}", tags=["trades"], dependencies=[Auth])
+def get_trade(trade_id: TradeId) -> dict:
+    """One of the first bot's trades; same as /v1/bots/{slug}/trades/{trade_id} for it."""
+    return trade_detail(pool, trade_id)
+
+
+@app.get("/v1/orders", tags=["orders"], dependencies=[Auth])
+def list_orders(f: Annotated[OrderFilters, Depends()], limit: Limit = 50, offset: Offset = 0,
+                sort: OrderSort = Sort.newest) -> dict:
+    """The first bot's orders; same as /v1/bots/{slug}/orders for it."""
+    return orders_page(pool, f, limit, offset, sort)
 
 
 # ---------- guides ----------
@@ -661,9 +842,9 @@ STORY_COLUMNS = """
 
 
 def news_db() -> ConnectionPool:
-    if news_pool is None:
+    if trading_pool is None:
         raise HTTPException(503, "news is not configured on this server (TRADING_DSN)")
-    return news_pool
+    return trading_pool
 
 
 def story_json(r: dict) -> dict:

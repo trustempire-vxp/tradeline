@@ -5,7 +5,7 @@
 #   bin/backtest --no-download   # reuse data already downloaded
 #   STRATEGY=TradelineNNFX bin/backtest   # test another strategy file (default: TradelineStrategy)
 #
-# Runs in one-off freqtrade containers (same image, same 1.2 GB memory cap) and writes to
+# Runs in one-off freqtrade containers (same image, 1.2 GB memory cap: BT_MEM_LIMIT) and writes to
 # freqtrade/user_data/backtest_results/. The live/dry-run bot keeps running; this never places orders.
 #
 # Freqtrade's own lookahead-analysis can't judge this strategy (it reruns one pair alone, which
@@ -26,7 +26,8 @@ mkdir -p "$OUT"
 STAMP=$(date -u +%Y%m%d-%H%M)
 LOG="$OUT/summary-$STRATEGY-$STAMP.txt"
 
-ft() { docker compose run --rm --no-deps -T freqtrade "$@"; }
+# The bots run with FT_MEM_LIMIT (700 MB); a backtest over 100 coins needs more.
+ft() { FT_MEM_LIMIT="${BT_MEM_LIMIT:-1200m}" docker compose run --rm --no-deps -T freqtrade "$@"; }
 
 d() { date -u -d "$1" +%Y%m%d; }
 END=$(d "today")

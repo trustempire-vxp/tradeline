@@ -1,7 +1,8 @@
 # Tradeline
 
-A Freqtrade bot for Bybit USDT perpetuals on a Hetzner CAX11 (ARM64, 4 GB), with an automatic kill
-switch, a multi-source news collector, a veto-only AI analyst (Claude), and n8n for reports.
+Freqtrade bots for Bybit USDT perpetuals on a Hetzner CAX11 (ARM64, 4 GB), each with its own strategy,
+database and automatic kill switch, plus a multi-source news collector, a veto-only AI analyst (Claude), and
+n8n for reports.
 
 - Architecture: https://claude.ai/artifact/VgmShZAP51nHhJgMKmRSZR
 - Build checklist (follow this): https://claude.ai/artifact/FM81KuHDQwGFQ37JxFw9sz
@@ -11,18 +12,20 @@ switch, a multi-source news collector, a veto-only AI analyst (Claude), and n8n 
 > against BTC. When BTC's daily SMA30 > SMA90 it holds the 5 strongest coins long; otherwise it shorts the
 > 5 weakest. A position closes when the coin drops out of the top 15, the regime flips, or its stop hits
 > (2.5x daily ATR, trailing after 3 ATR profit). Each trade risks ~1% of the account. 4h candles, 1x leverage.
-> Backtest it (below) and keep it on demo before real money.
-> An alternative, `TradelineNNFX.py` (No Nonsense Forex style: Kijun baseline, Aroon, DI, ADX, exit; daily
-> candles; half off at +1 ATR), inherits all safety checks; test it with `STRATEGY=TradelineNNFX bin/backtest`.
+> Backtest it (below) and keep it on demo before real money. It is bot `momentum`.
+> The second bot, `nnfx`, runs `TradelineNNFX.py` (No Nonsense Forex style: Kijun baseline, Aroon, DI, ADX,
+> exit; daily candles; half off at +1 ATR). It inherits all safety checks; backtest it with
+> `STRATEGY=TradelineNNFX bin/backtest`.
 > Keep `confirm_trade_entry`, `bot_loop_start` and `custom_exit`'s event exit: they are the safety checks.
 
 ## What runs
 
 | Service | Does | Can it trade? |
 |---|---|---|
-| `freqtrade` | Strategy, orders, stop-losses on Bybit, Telegram commands, FreqUI on 127.0.0.1:8080 | Yes, the only one |
+| `freqtrade` | Bot `momentum`: strategy, orders, stop-losses on Bybit, Telegram commands, FreqUI on 127.0.0.1:8080 | Yes |
+| `freqtrade-nnfx` | Bot `nnfx`, the same with `TradelineNNFX`, its own Bybit sub-account and Telegram bot, FreqUI on 127.0.0.1:8083 | Yes |
 | `postgres` | Trades, kill switch, news, vetoes. Separate role per service | - |
-| `watchdog` | Trips the kill switch on daily loss, drawdown, exchange errors, stale heartbeat | No |
+| `watchdog` | Trips each bot's kill switch on daily loss, drawdown, exchange errors, stale heartbeat | No |
 | `news` | RSS, Finnhub, CryptoPanic, GDELT, Bybit announcements, economic calendar; dedup, urgency, blackouts | No |
 | `analyst` | Claude Haiku tags news, Claude Sonnet may write a veto (block entries 15-240 min) | No |
 | `n8n` + `runners` | Daily and weekly reports, read-only | No |
@@ -54,6 +57,8 @@ don't need it.
 | `GET /v1/trades/{id}` | one trade with its orders |
 | `GET /v1/guides`, `/v1/guides/{slug}` | educational guides from the Markdown files in `guides/` (see `guides/README.md`) |
 | `GET /v1/orders` | orders across all trades, newest first, each with its trade's `trade_id`, `pair`, `trade_side`, `leverage` |
+| `GET /v1/bots` | the trading bots from `control.bots`: name, strategy, summary, description, risk note, `live` (false = dry run) and teaser `stats` (closed and active trades, win rate, average profit %, first trade; no amounts) |
+| `GET /v1/bots/{slug}/trades`, `/trades/summary`, `/trades/{id}`, `/orders` | the same as the routes above, for one bot. The routes without `/bots/{slug}` serve the first bot (database `freqtrade`) and stay for older app builds |
 | `GET /v1/news/stories` | market stories, newest first, duplicates left out; `category` = `crypto`, `economy`, `geopolitics` or `us_politics`; `limit` (1-200, default 20), `offset` (no token) |
 | `GET /v1/news/stories/{id}` | one story with its source articles (`items`), including those of merged duplicates (no token) |
 | `GET /v1/news/events?from=&to=` | economic calendar for UTC days `from`..`to` (inclusive, at most 31 days), each event with its no-entry `blackout`, plus the `active_blackout` right now (no token) |
@@ -86,14 +91,58 @@ Closed trades carry `profit_abs`/`profit_pct` as Freqtrade booked them (after fe
 carry `current_rate` and `unrealized_profit_abs`/`unrealized_profit_pct`, estimated from Bybit's last price
 before fees (null if Bybit doesn't answer). Times are UTC with a `Z`; percentages are plain numbers (1.5 = 1.5%).
 
-On an existing server: `git pull`, run `bin/gen-secrets` (it adds `API_TOKEN` and keeps everything else), then
-`docker compose up -d --build api`.
+On an existing server: `git pull`, run `bin/gen-secrets` (it adds `API_TOKEN` and keeps everything else),
+then `bin/migrate && docker compose up -d --build` (applies new database changes from `db/init/migrations/`
+and rebuilds what reads them).
+
+### Bots
+
+Each trading bot is a row in `control.bots` (slug, name, strategy, texts for the app, its Freqtrade database,
+`live`, `public`, `enabled`, `sort`) and a Freqtrade service in `compose.yaml`. Today there are two:
+
+| Slug | Strategy | Database | Service | FreqUI | Config |
+|---|---|---|---|---|---|
+| `momentum` | `TradelineStrategy` | `freqtrade` | `freqtrade` | 127.0.0.1:8080 | `config.json` + `secrets.json` |
+| `nnfx` | `TradelineNNFX` | `freqtrade_nnfx` | `freqtrade-nnfx` | 127.0.0.1:8083 | `config.json` + `bots/nnfx/config.json` + `bots/nnfx/secrets.json` |
+
+Every bot has its own Bybit sub-account, Telegram bot, kill switch (`TRADELINE_BOT` in its service tells the
+strategy which one) and log file (`freqtrade/user_data/logs/freqtrade-<slug>.log`). AI vetoes and news
+blackouts apply to all bots. Each Freqtrade gets 700 MB (`FT_MEM_LIMIT` in `.env`). With two bots the
+compose limits add up to 3,996 of the CAX11's 4,096 MB, so check `docker stats --no-stream`, `free -m` and
+`journalctl -k | grep -i oom` after deploying, and raise the limit after moving to a bigger server.
+
+The slug is in URLs and, later, in store subscriptions: never rename it. Change texts or flags with SQL; the
+API picks them up within 30 seconds:
+
+```bash
+docker compose exec postgres psql -U postgres -d trading -c "update control.bots set live = true where slug = 'momentum'"
+```
+
+Set `live = true` only when that bot trades real money (`dry_run: false`): the app labels the others as demo.
+`public = false` hides a bot from the app. `enabled = false` stops the watchdog watching it (for a bot you
+retire: stop its service too; its entries stay blocked).
+
+To give `nnfx` its own keys: create a Bybit sub-account and API key, and a second Telegram bot with @BotFather
+(two Freqtrades can't share one token). Put them in `freqtrade/user_data/bots/nnfx/secrets.json`, set
+`telegram.enabled` to `true` there (and `dry_run` to `false` for Bybit demo trading, like `momentum`), then
+`docker compose restart freqtrade-nnfx`. Until then it runs as a dry run with Telegram off.
+
+To add another bot: a migration that inserts its `control.bots` row, a `freqtrade-<slug>` service in
+`compose.yaml` (copy `freqtrade-nnfx`: new strategy, database, log file, port, `TRADELINE_BOT`), and
+`freqtrade/user_data/bots/<slug>/config.json` + `secrets.json`. On the server: `git pull`, `bin/gen-secrets`,
+`bin/migrate` (creates the database and the kill-switch row), fill in the secrets, `docker compose up -d --build`.
+
+Moving an existing server to two bots (once): `git pull`, `bin/gen-secrets` (protects and fills the new
+secrets file), then `bin/migrate && docker compose up -d --build` in one go. Between the two, the
+old Freqtrade and watchdog can't read the new kill-switch tables; both fail closed (no new entries, no
+Healthchecks ping) for that minute. Re-import `n8n/daily-report.json` in n8n afterwards: the old report
+query expects a single kill-switch row.
 
 ## Safety model
 
 Freqtrade checks, before every entry, in `confirm_trade_entry` (fails closed if the database is unreachable):
 
-1. kill switch off, and the watchdog was seen in the last 3 minutes
+1. its own bot's kill switch off, and the watchdog was seen in the last 3 minutes
 2. no active AI veto for the pair or `*`
 3. no economic-calendar blackout (FOMC, CPI, NFP, ...)
 
@@ -101,26 +150,28 @@ Plus the price guard (a 15% range in 5 one-minute candles blocks entries for 30 
 it's BTC or ETH, with a Telegram message; only on that coin otherwise, logged) and Freqtrade
 protections (cooldown, stoploss guard, max drawdown). Open trades always keep their stop-loss on Bybit.
 
-Kill switch limits live in `control.bot_state` (defaults: 5% daily loss, 10% drawdown, 5 errors in 10 minutes).
+Kill switch limits live in `control.bot_state`, one row per bot (defaults: 5% daily loss, 10% drawdown, 5 errors
+in 10 minutes; `capital_usdt` from `CAPITAL_USDT` in `.env` when the bot was added).
 
 ## Day-to-day commands
 
 ```bash
-bin/killswitch status        # state, active trips, history
-bin/killswitch on "reason"   # manual stop of new entries
-bin/killswitch off           # remove the manual stop
-bin/killswitch reset         # after a max-drawdown trip, once you've reviewed what happened
+bin/killswitch status               # every bot's state, active trips, history
+bin/killswitch on nnfx "reason"     # manual stop of new entries for one bot (or: all)
+bin/killswitch off nnfx             # remove the manual stop (or: all)
+bin/killswitch reset nnfx           # after a max-drawdown trip, once you've reviewed what happened
 bin/news-status              # source health, upcoming blackouts, active vetoes, AI runs
 bin/backup --list            # backup snapshots
-docker compose logs -f --tail 100 freqtrade
+bin/migrate --status         # database changes applied and pending (bin/migrate applies them)
+docker compose logs -f --tail 100 freqtrade        # or freqtrade-nnfx
 ```
 
-Telegram (Freqtrade's bot): `/status`, `/profit`, `/stopentry` (pause new entries), `/forceexit all` (flatten).
+Telegram (each bot's own Telegram bot): `/status`, `/profit`, `/stopentry` (pause new entries), `/forceexit all` (flatten).
 
 Change limits, for example a 4% daily loss:
 
 ```bash
-docker compose exec postgres psql -U postgres -d trading -c "update control.bot_state set daily_loss_pct = 4"
+docker compose exec postgres psql -U postgres -d trading -c "update control.bot_state set daily_loss_pct = 4 where bot = 'nnfx'"
 ```
 
 ## Backtesting
@@ -132,14 +183,14 @@ bin/backtest --no-download  # rerun on the data you already have
 STRATEGY=TradelineNNFX bin/backtest   # test the NNFX-style 5-indicator strategy instead
 ```
 
-To make the bot trade a different strategy, add the line `FT_STRATEGY=TradelineNNFX` to `.env` and run
-`docker compose up -d freqtrade` (without the line it runs `TradelineStrategy`).
+Each bot's strategy is fixed in its service in `compose.yaml` and in its `control.bots` row.
 
 Runs in separate containers; the live bot keeps running. The summary lands in
 `freqtrade/user_data/backtest_results/summary-*.txt`. Look at total profit, max drawdown, number of
 trades, win rate, the monthly breakdown and the per-tag table (mom_long vs mom_short).
 Results include Bybit fees and funding but not slippage, and use today's top-100 list (coins that
-died are missing), so treat them as optimistic. After changing the strategy: `docker compose restart freqtrade`.
+died are missing), so treat them as optimistic. Backtests get 1.2 GB (`BT_MEM_LIMIT`). After changing a
+strategy: `docker compose restart freqtrade freqtrade-nnfx` (NNFX inherits from `TradelineStrategy`).
 
 ## Setup
 
@@ -148,7 +199,8 @@ Follow the build checklist. In short:
 ```bash
 bin/gen-secrets                       # run FIRST: protects your keys from git, generates passwords
 nano .env                             # fill the FILL keys
-nano freqtrade/user_data/secrets.json # Bybit key/secret, Telegram token, chat id, your user id
+nano freqtrade/user_data/secrets.json # momentum: Bybit key/secret, Telegram token, chat id, your user id
+nano freqtrade/user_data/bots/nnfx/secrets.json   # nnfx: its own sub-account key and Telegram bot
 docker compose up -d --build
 bin/backup-init && bin/backup && bin/install-cron
 ```
@@ -159,9 +211,9 @@ there (for example BTC, ETH, SOL, XRP, DOGE). A market-wide veto (`*`) still cov
 Edit `news/sources.yaml` to add or weight news sources; `docker compose restart news` applies it.
 The FOMC dates in `sources.yaml` need a yearly update from federalreserve.gov.
 
-`.env` and `freqtrade/user_data/secrets.json` are in the repo with **empty values only**. `bin/gen-secrets`
-marks both as skip-worktree (git ignores your local edits, so `git add -A` can't pick up keys) and turns on
+`.env` and every `secrets.json` under `freqtrade/user_data/` are in the repo with **empty values only**.
+`bin/gen-secrets` marks them as skip-worktree (git ignores your local edits, so `git add -A` can't pick up keys) and turns on
 `.githooks/pre-commit`, which refuses any commit with a filled-in key. Run it once on every fresh clone
 before typing a key. If a template change upstream ever makes `git pull` complain about these files:
-`git update-index --no-skip-worktree .env freqtrade/user_data/secrets.json && git stash && git pull && git stash pop`,
+`git update-index --no-skip-worktree .env freqtrade/user_data/secrets.json freqtrade/user_data/bots/*/secrets.json && git stash && git pull && git stash pop`,
 then run `bin/gen-secrets` again.
