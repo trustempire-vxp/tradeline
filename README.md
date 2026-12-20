@@ -13,8 +13,8 @@ n8n for reports.
 > 5 weakest. A position closes when the coin drops out of the top 15, the regime flips, or its stop hits
 > (2.5x daily ATR, trailing after 3 ATR profit). Each trade risks ~1% of the account. 4h candles, 1x leverage.
 > Backtest it (below) and keep it on demo before real money. It is bot `momentum`.
-> The second bot, `nnfx`, runs `TradelineNNFX.py` (No Nonsense Forex style: Kijun baseline, Aroon, DI, ADX,
-> exit; daily candles; half off at +1 ATR, the rest at +2 ATR). It inherits all safety checks; backtest it with
+> Bot `nnfx` runs `TradelineNNFX.py` (No Nonsense Forex style: Kijun baseline, Aroon, DI, ADX, exit; daily
+> candles; half off at +1 ATR, the rest at +2 ATR). It inherits all safety checks; backtest it with
 > `STRATEGY=TradelineNNFX bin/backtest`.
 > Keep `confirm_trade_entry`, `bot_loop_start` and `custom_exit`'s event exit: they are the safety checks.
 
@@ -22,8 +22,8 @@ n8n for reports.
 
 | Service | Does | Can it trade? |
 |---|---|---|
-| `freqtrade` | Bot `momentum`: strategy, orders, stop-losses on Bybit, Telegram commands, FreqUI on 127.0.0.1:8080 | Yes |
-| `freqtrade-nnfx` | Bot `nnfx`, the same with `TradelineNNFX`, its own Bybit sub-account and Telegram bot, FreqUI on 127.0.0.1:8083 | Yes |
+| `freqtrade` | Bot `nnfx`: strategy, orders, stop-losses on Bybit, Telegram commands, FreqUI on 127.0.0.1:8080 | Yes |
+| `freqtrade-momentum` | Bot `momentum`, the same with `TradelineStrategy`, its own Bybit sub-account and Telegram bot, FreqUI on 127.0.0.1:8083 | Yes |
 | `postgres` | Trades, kill switch, news, vetoes. Separate role per service | - |
 | `watchdog` | Trips each bot's kill switch on daily loss, drawdown, exchange errors, stale heartbeat | No |
 | `news` | RSS, Finnhub, CryptoPanic, GDELT, Bybit announcements, economic calendar; dedup, urgency, blackouts | No |
@@ -58,7 +58,7 @@ don't need it.
 | `GET /v1/guides`, `/v1/guides/{slug}` | educational guides from the Markdown files in `guides/` (see `guides/README.md`) |
 | `GET /v1/orders` | orders across all trades, newest first, each with its trade's `trade_id`, `pair`, `trade_side`, `leverage` |
 | `GET /v1/bots` | the trading bots from `control.bots`: name, strategy, summary, description, risk note, `live` (false = dry run) and teaser `stats` (closed and active trades, win rate, average profit %, first trade; no amounts) |
-| `GET /v1/bots/{slug}/trades`, `/trades/summary`, `/trades/{id}`, `/orders` | the same as the routes above, for one bot. The routes without `/bots/{slug}` serve the first bot (database `freqtrade`) and stay for older app builds |
+| `GET /v1/bots/{slug}/trades`, `/trades/summary`, `/trades/{id}`, `/orders` | the same as the routes above, for one bot. The routes without `/bots/{slug}` serve the original bot (`nnfx`, database `freqtrade`) and stay until the app uses the per-bot paths |
 | `GET /v1/news/stories` | market stories, newest first, duplicates left out; `category` = `crypto`, `economy`, `geopolitics` or `us_politics`; `limit` (1-200, default 20), `offset` (no token) |
 | `GET /v1/news/stories/{id}` | one story with its source articles (`items`), including those of merged duplicates (no token) |
 | `GET /v1/news/events?from=&to=` | economic calendar for UTC days `from`..`to` (inclusive, at most 31 days), each event with its no-entry `blackout`, plus the `active_blackout` right now (no token) |
@@ -102,8 +102,12 @@ Each trading bot is a row in `control.bots` (slug, name, strategy, texts for the
 
 | Slug | Strategy | Database | Service | FreqUI | Config |
 |---|---|---|---|---|---|
-| `momentum` | `TradelineStrategy` | `freqtrade` | `freqtrade` | 127.0.0.1:8080 | `config.json` + `secrets.json` |
-| `nnfx` | `TradelineNNFX` | `freqtrade_nnfx` | `freqtrade-nnfx` | 127.0.0.1:8083 | `config.json` + `bots/nnfx/config.json` + `bots/nnfx/secrets.json` |
+| `momentum` | `TradelineStrategy` | `freqtrade_momentum` | `freqtrade-momentum` | 127.0.0.1:8083 | `config.json` + `bots/momentum/config.json` + `bots/momentum/secrets.json` |
+| `nnfx` | `TradelineNNFX` | `freqtrade` | `freqtrade` | 127.0.0.1:8080 | `config.json` + `secrets.json` |
+
+`nnfx` is the original Freqtrade: it ran `TradelineNNFX` through `FT_STRATEGY` in `.env`, which compose no
+longer reads (delete the line). Its trades, including two early `TradelineStrategy` trades from 2026-12-08, and
+its kill-switch state stayed with it. `momentum` started on 2026-12-20 with an empty database.
 
 Every bot has its own Bybit sub-account, Telegram bot, kill switch (`TRADELINE_BOT` in its service tells the
 strategy which one) and log file (`freqtrade/user_data/logs/freqtrade-<slug>.log`). AI vetoes and news
@@ -122,13 +126,13 @@ Set `live = true` only when that bot trades real money (`dry_run: false`): the a
 `public = false` hides a bot from the app. `enabled = false` stops the watchdog watching it (for a bot you
 retire: stop its service too; its entries stay blocked).
 
-To give `nnfx` its own keys: create a Bybit sub-account and API key, and a second Telegram bot with @BotFather
-(two Freqtrades can't share one token). Put them in `freqtrade/user_data/bots/nnfx/secrets.json`, set
-`telegram.enabled` to `true` there (and `dry_run` to `false` for Bybit demo trading, like `momentum`), then
-`docker compose restart freqtrade-nnfx`. Until then it runs as a dry run with Telegram off.
+To give `momentum` its own keys: create a Bybit sub-account and API key, and a second Telegram bot with
+@BotFather (two Freqtrades can't share one token). Put them in `freqtrade/user_data/bots/momentum/secrets.json`,
+set `telegram.enabled` to `true` there (and `dry_run` to `false` for Bybit demo trading, like `nnfx`), then
+`docker compose restart freqtrade-momentum`. Until then it runs as a dry run with Telegram off.
 
 To add another bot: a migration that inserts its `control.bots` row, a `freqtrade-<slug>` service in
-`compose.yaml` (copy `freqtrade-nnfx`: new strategy, database, log file, port, `TRADELINE_BOT`), and
+`compose.yaml` (copy `freqtrade-momentum`: new strategy, database, log file, port, `TRADELINE_BOT`), and
 `freqtrade/user_data/bots/<slug>/config.json` + `secrets.json`. On the server: `git pull`, `bin/gen-secrets`,
 `bin/migrate` (creates the database and the kill-switch row), fill in the secrets, `docker compose up -d --build`.
 
@@ -163,7 +167,7 @@ bin/killswitch reset nnfx           # after a max-drawdown trip, once you've rev
 bin/news-status              # source health, upcoming blackouts, active vetoes, AI runs
 bin/backup --list            # backup snapshots
 bin/migrate --status         # database changes applied and pending (bin/migrate applies them)
-docker compose logs -f --tail 100 freqtrade        # or freqtrade-nnfx
+docker compose logs -f --tail 100 freqtrade        # nnfx; freqtrade-momentum for momentum
 ```
 
 Telegram (each bot's own Telegram bot): `/status`, `/profit`, `/stopentry` (pause new entries), `/forceexit all` (flatten).
@@ -190,7 +194,7 @@ Runs in separate containers; the live bot keeps running. The summary lands in
 trades, win rate, the monthly breakdown and the per-tag table (mom_long vs mom_short).
 Results include Bybit fees and funding but not slippage, and use today's top-100 list (coins that
 died are missing), so treat them as optimistic. Backtests get 1.2 GB (`BT_MEM_LIMIT`). After changing a
-strategy: `docker compose restart freqtrade freqtrade-nnfx` (NNFX inherits from `TradelineStrategy`).
+strategy: `docker compose restart freqtrade freqtrade-momentum` (NNFX inherits from `TradelineStrategy`).
 
 ## Setup
 
@@ -199,8 +203,8 @@ Follow the build checklist. In short:
 ```bash
 bin/gen-secrets                       # run FIRST: protects your keys from git, generates passwords
 nano .env                             # fill the FILL keys
-nano freqtrade/user_data/secrets.json # momentum: Bybit key/secret, Telegram token, chat id, your user id
-nano freqtrade/user_data/bots/nnfx/secrets.json   # nnfx: its own sub-account key and Telegram bot
+nano freqtrade/user_data/secrets.json # nnfx: Bybit key/secret, Telegram token, chat id, your user id
+nano freqtrade/user_data/bots/momentum/secrets.json   # momentum: its own sub-account key and Telegram bot
 docker compose up -d --build
 bin/backup-init && bin/backup && bin/install-cron
 ```
