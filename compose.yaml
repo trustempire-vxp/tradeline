@@ -149,6 +149,8 @@ services:
     environment:
       # Read-only role that already exists for reports; it cannot change or place trades.
       FREQTRADE_DSN: postgresql://reporter:${PG_REPORTER_PASSWORD}@postgres:5432/freqtrade
+      # Same read-only role; it can already read the news schema (db/init grants). Feeds /v1/news/*.
+      TRADING_DSN: postgresql://reporter:${PG_REPORTER_PASSWORD}@postgres:5432/trading
       API_TOKEN: ${API_TOKEN}
       CORS_ORIGINS: ${API_CORS_ORIGINS:-}
     volumes:

@@ -37,9 +37,10 @@ phishing. `trade.` and `n8n.` stay behind Cloudflare Access.
 
 ## Trades API (for the app)
 
-`api` serves Freqtrade's trades as JSON. It reads the `freqtrade` database with the read-only `reporter`
-role, so it can't place, change or close anything. Every route except `/v1/health` needs the header
-`Authorization: Bearer <API_TOKEN>` (`bin/gen-secrets` generates `API_TOKEN` in `.env`).
+`api` serves Freqtrade's trades and the collected market news as JSON. It reads the `freqtrade` and
+`trading` databases with the read-only `reporter` role, so it can't place, change or close anything.
+Every route except `/v1/health` and `/v1/news/*` needs the header `Authorization: Bearer <API_TOKEN>`
+(`bin/gen-secrets` generates `API_TOKEN` in `.env`). News is public because it is free in the app.
 
 Expose it with a tunnel public hostname such as `api.tradecentar.com` -> `http://localhost:8082`. Keep it
 **out** of Cloudflare Access: the phone apps can't pass an Access login, the bearer token protects it instead.
@@ -53,6 +54,9 @@ don't need it.
 | `GET /v1/trades/{id}` | one trade with its orders |
 | `GET /v1/guides`, `/v1/guides/{slug}` | educational guides from the Markdown files in `guides/` (see `guides/README.md`) |
 | `GET /v1/orders` | orders across all trades, newest first, each with its trade's `trade_id`, `pair`, `trade_side`, `leverage` |
+| `GET /v1/news/stories` | market stories, newest first, duplicates left out; `category` = `crypto`, `economy`, `geopolitics` or `us_politics`; `limit` (1-200, default 20), `offset` (no token) |
+| `GET /v1/news/stories/{id}` | one story with its source articles (`items`), including those of merged duplicates (no token) |
+| `GET /v1/news/events?from=&to=` | economic calendar for UTC days `from`..`to` (inclusive, at most 31 days), each event with its no-entry `blackout`, plus the `active_blackout` right now (no token) |
 | `GET /v1/health` | `{"status":"ok"}` when the database answers (no token) |
 | `GET /docs`, `/openapi.json` | interactive docs and the schema (generate the Kotlin client from it) |
 
@@ -75,6 +79,7 @@ Filters for `/v1/orders`:
 TOKEN=$(grep ^API_TOKEN= .env | cut -d= -f2)
 curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8082/v1/trades?status=active"
 curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8082/v1/trades?status=closed&from=2026-12-01&to=2026-12-31"
+curl -s "http://127.0.0.1:8082/v1/news/stories?category=crypto&limit=5"
 ```
 
 Closed trades carry `profit_abs`/`profit_pct` as Freqtrade booked them (after fees and funding). Active trades
@@ -92,7 +97,7 @@ Freqtrade checks, before every entry, in `confirm_trade_entry` (fails closed if 
 2. no active AI veto for the pair or `*`
 3. no economic-calendar blackout (FOMC, CPI, NFP, ...)
 
-Plus the price guard (a 3% range in 5 one-minute candles blocks entries for 30 minutes: on every coin when
+Plus the price guard (a 15% range in 5 one-minute candles blocks entries for 30 minutes: on every coin when
 it's BTC or ETH, with a Telegram message; only on that coin otherwise, logged) and Freqtrade
 protections (cooldown, stoploss guard, max drawdown). Open trades always keep their stop-loss on Bybit.
 

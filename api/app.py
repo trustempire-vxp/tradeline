@@ -1,8 +1,9 @@
 """
 Tradeline API: read-only JSON over HTTP for the mobile/web app.
 
-Reads Freqtrade's own `trades` and `orders` tables (database `freqtrade`) with the read-only
-`reporter` role. It cannot place, change or close a trade. Every route except /v1/health needs
+Reads Freqtrade's own `trades` and `orders` tables (database `freqtrade`) and the news collector's
+tables (database `trading`, schema `news`) with the read-only `reporter` role. It cannot place,
+change or close a trade. Every route except /v1/health and /v1/news/* needs
 `Authorization: Bearer <API_TOKEN>`.
 
 Routes (interactive docs at /docs, schema at /openapi.json for client generation):
@@ -13,6 +14,9 @@ Routes (interactive docs at /docs, schema at /openapi.json for client generation
   GET /v1/orders                  orders across all trades, filtered and paginated
   GET /v1/guides                  educational guides (Markdown files in guides/), without their text
   GET /v1/guides/{slug}           one guide with its Markdown text
+  GET /v1/news/stories            no auth; market stories, newest first, filtered and paginated
+  GET /v1/news/stories/{id}       no auth; one story with its source articles
+  GET /v1/news/events             no auth; economic calendar for a date range, with no-entry blackouts
 
 Conventions: times are ISO 8601 in UTC with a trailing Z; money is in the stake currency (USDT);
 percentages are plain numbers (1.5 means 1.5%).
@@ -32,6 +36,7 @@ from typing import Annotated, Any
 import psycopg
 import requests
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Path as PathParam
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -42,6 +47,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("api")
 
 FREQTRADE_DSN = os.environ["FREQTRADE_DSN"]
+TRADING_DSN = os.environ.get("TRADING_DSN", "").strip()  # news tables; /v1/news/* answer 503 without it
 API_TOKEN = os.environ.get("API_TOKEN", "").strip()
 CORS_ORIGINS = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
 GUIDES_DIR = Path(os.environ.get("GUIDES_DIR", "/app/guides"))
@@ -50,25 +56,34 @@ PRICE_TTL = 15  # seconds a Bybit price snapshot is reused for open-trade P&L
 if len(API_TOKEN) < 32:
     raise SystemExit("API_TOKEN is missing or shorter than 32 characters; run bin/gen-secrets")
 
-pool = ConnectionPool(
-    FREQTRADE_DSN,
-    min_size=1,
-    max_size=4,
-    open=False,
-    kwargs={
-        "connect_timeout": 5,
-        "options": "-c statement_timeout=5000 -c default_transaction_read_only=on -c timezone=UTC",
-        "row_factory": dict_row,
-        "autocommit": True,
-    },
-)
+def read_only_pool(dsn: str) -> ConnectionPool:
+    return ConnectionPool(
+        dsn,
+        min_size=1,
+        max_size=4,
+        open=False,
+        kwargs={
+            "connect_timeout": 5,
+            "options": "-c statement_timeout=5000 -c default_transaction_read_only=on -c timezone=UTC",
+            "row_factory": dict_row,
+            "autocommit": True,
+        },
+    )
+
+
+pool = read_only_pool(FREQTRADE_DSN)
+news_pool = read_only_pool(TRADING_DSN) if TRADING_DSN else None
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     pool.open(wait=False)
+    if news_pool:
+        news_pool.open(wait=False)
     yield
     pool.close()
+    if news_pool:
+        news_pool.close()
 
 
 app = FastAPI(title="Tradeline API", version="1.0.0", lifespan=lifespan)
@@ -616,3 +631,171 @@ def get_guide(slug: str) -> dict:
     data = guide_summary(g)
     data["body_markdown"] = g["body_markdown"]
     return {"data": data}
+
+
+# ---------- news ----------
+# The `news` service writes stories (one per event, grouped across sources), their source articles
+# (`news.items`) and the economic calendar with its no-entry blackouts. The analyst marks a duplicate
+# story with `merged_into`: lists leave duplicates out, and a story's detail adds their articles and
+# sources. These routes need no token: market news is free in the app.
+
+class NewsCategory(str, Enum):
+    crypto = "crypto"
+    economy = "economy"
+    geopolitics = "geopolitics"
+    us_politics = "us_politics"
+
+
+MAX_EVENT_DAYS = 31
+MAX_STORY_ITEMS = 50
+BIGINT_MAX = 9_223_372_036_854_775_807
+
+# The summary is the first non-empty summary among the story's own articles, earliest published first.
+STORY_COLUMNS = """
+  s.id, s.title, s.category, s.first_seen_at, s.updated_at, s.sources, s.urgency, s.impact, s.assets,
+  s.merged_into,
+  (select i.summary from news.items i
+    where i.story_id = s.id and coalesce(i.summary, '') <> ''
+    order by i.published_at nulls last, i.id limit 1) as summary
+"""
+
+
+def news_db() -> ConnectionPool:
+    if news_pool is None:
+        raise HTTPException(503, "news is not configured on this server (TRADING_DSN)")
+    return news_pool
+
+
+def story_json(r: dict) -> dict:
+    return {
+        "id": r["id"],
+        "title": r["title"],
+        "category": r["category"],
+        "first_seen_at": iso(r["first_seen_at"]),
+        "updated_at": iso(r["updated_at"]),
+        "sources": list(r["sources"] or []),
+        "urgency": r["urgency"],
+        "impact": r["impact"],  # 1-5 from the analyst; null until analysed
+        "assets": list(r["assets"] or []),
+        "summary": r["summary"],
+    }
+
+
+def blackout_json(label: str, starts_at, ends_at, event_title: str | None, event_release_at) -> dict:
+    return {
+        "label": label,
+        "starts_at": iso(starts_at),
+        "ends_at": iso(ends_at),
+        "event_title": event_title,
+        "event_release_at": iso(event_release_at),
+    }
+
+
+@app.get("/v1/news/stories", tags=["news"])
+def list_stories(
+    category: Annotated[NewsCategory | None, Query(
+        description="crypto, economy, geopolitics or us_politics; omitted = all")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict:
+    """Market stories, newest first (by when the first source reported them). Duplicates are left out."""
+    where, params = " where s.merged_into is null", []
+    if category:
+        where += " and s.category = %s"
+        params.append(category.value)
+    with news_db().connection() as conn:
+        total = conn.execute(f"select count(*) as n from news.stories s{where}", params).fetchone()["n"]
+        rows = conn.execute(
+            f"select {STORY_COLUMNS} from news.stories s{where} "
+            "order by s.first_seen_at desc, s.id desc limit %s offset %s",
+            [*params, limit, offset],
+        ).fetchall()
+    nxt = offset + len(rows)
+    return {
+        "data": [story_json(r) for r in rows],
+        "pagination": {"limit": limit, "offset": offset, "total": total, "next_offset": nxt if nxt < total else None},
+    }
+
+
+@app.get("/v1/news/stories/{story_id}", tags=["news"])
+def get_story(story_id: Annotated[int, PathParam(ge=1, le=BIGINT_MAX)]) -> dict:
+    """One story with its source articles, newest first, including those of duplicates merged into it.
+    The id of a duplicate returns the story it was merged into."""
+    with news_db().connection() as conn:
+        r = None
+        for _ in range(5):  # follow merged_into; duplicates point at the story that lists show
+            r = conn.execute(f"select {STORY_COLUMNS} from news.stories s where s.id = %s", [story_id]).fetchone()
+            if r is None:
+                raise HTTPException(404, "story not found")
+            if r["merged_into"] is None:
+                break
+            story_id = r["merged_into"]
+        dups = conn.execute("select id, sources from news.stories where merged_into = %s", [story_id]).fetchall()
+        items = conn.execute(
+            "select id, source, title, summary, url, published_at from news.items where story_id = any(%s) "
+            "order by published_at desc nulls last, id desc limit %s",
+            [[story_id, *(d["id"] for d in dups)], MAX_STORY_ITEMS],
+        ).fetchall()
+    data = story_json(r)
+    for d in dups:
+        data["sources"] += [s for s in d["sources"] or [] if s not in data["sources"]]
+    data["items"] = [
+        {
+            "id": i["id"],
+            "source": i["source"],
+            "title": i["title"],
+            "summary": i["summary"],
+            "url": i["url"],
+            "published_at": iso(i["published_at"]),
+        }
+        for i in items
+    ]
+    return {"data": data}
+
+
+@app.get("/v1/news/events", tags=["news"])
+def list_events(
+    from_: Annotated[str, Query(alias="from", description="First UTC day, inclusive. ISO date (2026-12-17)")],
+    to: Annotated[str, Query(description=f"Last UTC day, inclusive. ISO date (2026-12-24); at most {MAX_EVENT_DAYS} days")],
+) -> dict:
+    """Economic calendar releases in a range of UTC days, earliest first, each with its no-entry blackout
+    if it has one. `active_blackout` is the blackout in force right now, whatever the range."""
+    start = to_utc_naive(from_, "from", False)
+    end = to_utc_naive(to, "to", True)
+    if start >= end:
+        raise HTTPException(422, "`from` must be before `to`")
+    if end - start > timedelta(days=MAX_EVENT_DAYS):
+        raise HTTPException(422, f"the range is limited to {MAX_EVENT_DAYS} days")
+    with news_db().connection() as conn:
+        rows = conn.execute(
+            "select e.id, e.title, e.country, e.impact, e.release_at, e.forecast, e.previous, e.actual, "
+            "       b.label, b.starts_at, b.ends_at "
+            "from news.events e left join news.blackouts b on b.event_id = e.id "
+            "where e.release_at >= %s and e.release_at < %s order by e.release_at, e.id",
+            [start, end],
+        ).fetchall()
+        active = conn.execute(
+            "select b.label, b.starts_at, b.ends_at, e.title, e.release_at "
+            "from news.blackouts b left join news.events e on e.id = b.event_id "
+            "where b.starts_at <= now() and now() < b.ends_at order by b.ends_at desc limit 1",
+        ).fetchone()
+    return {
+        "data": [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "country": r["country"],
+                "impact": (r["impact"] or "").lower() or None,  # high | medium | low
+                "release_at": iso(r["release_at"]),
+                "forecast": r["forecast"],
+                "previous": r["previous"],
+                "actual": r["actual"],
+                "blackout": blackout_json(r["label"], r["starts_at"], r["ends_at"], r["title"], r["release_at"])
+                if r["label"] is not None else None,
+            }
+            for r in rows
+        ],
+        "active_blackout": blackout_json(
+            active["label"], active["starts_at"], active["ends_at"], active["title"], active["release_at"],
+        ) if active else None,
+    }
