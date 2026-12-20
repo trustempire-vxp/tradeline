@@ -65,7 +65,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const t = $('Trades today').first().json;      // rename to match your node names\nconst s = $input.first().json;\nconst lines = [\n  `Tradeline daily report`,\n  `momentum, closed today: ${t.closed_today} (${t.wins_today} wins), P&L ${Number(t.pnl_today).toFixed(2)} USDT`,\n  `Open now: ${t.open_now}. All-time P&L ${Number(t.pnl_all_time).toFixed(2)} USDT`,\n  `Kill switches (trips in 24h: ${s.trips_24h}):\\n${s.kill_switches}`,\n  `AI vetoes in 24h: ${s.vetoes_24h}` + (s.veto_list ? `\\n${s.veto_list}` : ''),\n  `News items in 24h: ${s.news_items_24h}` + (s.stale_sources ? `. Stale sources: ${s.stale_sources}` : ''),\n  `Blackouts next 24h:` + (s.blackouts_next_24h ? `\\n${s.blackouts_next_24h}` : ' none'),\n  `AI tokens 24h: ${s.ai_tokens_24h}`,\n];\nreturn [{ json: { text: lines.join('\\n') } }];"
+        "jsCode": "const t = $('Trades today').first().json;      // rename to match your node names\nconst s = $input.first().json;\nconst lines = [\n  `Tradeline daily report`,\n  `nnfx, closed today: ${t.closed_today} (${t.wins_today} wins), P&L ${Number(t.pnl_today).toFixed(2)} USDT`,\n  `Open now: ${t.open_now}. All-time P&L ${Number(t.pnl_all_time).toFixed(2)} USDT`,\n  `Kill switches (trips in 24h: ${s.trips_24h}):\\n${s.kill_switches}`,\n  `AI vetoes in 24h: ${s.vetoes_24h}` + (s.veto_list ? `\\n${s.veto_list}` : ''),\n  `News items in 24h: ${s.news_items_24h}` + (s.stale_sources ? `. Stale sources: ${s.stale_sources}` : ''),\n  `Blackouts next 24h:` + (s.blackouts_next_24h ? `\\n${s.blackouts_next_24h}` : ' none'),\n  `AI tokens 24h: ${s.ai_tokens_24h}`,\n];\nreturn [{ json: { text: lines.join('\\n') } }];"
       },
       "name": "Format message",
       "type": "n8n-nodes-base.code",
