@@ -1,6 +1,7 @@
 #!/bin/sh
 # Runs once, on the first start of an empty Postgres volume.
-# Creates one role per service, three databases, the trading schema and all grants.
+# Creates one role per service, three databases, the trading schema and all grants. 02-bots.sh then adds
+# the Freqtrade database of every further bot in control.bots.
 set -eu
 
 psql -v ON_ERROR_STOP=1 -U postgres \
@@ -38,3 +39,14 @@ SQL
 psql -v ON_ERROR_STOP=1 -U postgres -d trading \
   -v capital="${CAPITAL_USDT:-1000}" \
   -f /docker-entrypoint-initdb.d/sql/trading.sql
+
+# Schema changes made after the first release, in order, each in one transaction. bin/migrate applies the
+# same files on an existing server; control.schema_migrations records which ones a database has.
+psql -v ON_ERROR_STOP=1 -U postgres -d trading -c \
+  "CREATE TABLE IF NOT EXISTS control.schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
+for f in /docker-entrypoint-initdb.d/migrations/*.sql; do
+  [ -e "$f" ] || continue
+  v=$(basename "$f" .sql)
+  psql -v ON_ERROR_STOP=1 -U postgres -d trading -1 -f "$f" \
+    -c "INSERT INTO control.schema_migrations (version) VALUES ('$v')"
+done

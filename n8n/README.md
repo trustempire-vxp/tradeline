@@ -39,9 +39,8 @@ from trades;
 
 ```sql
 select
-  (select kill_switch from control.bot_state) as kill_switch,
-  (select reason from control.bot_state) as kill_reason,
-  (select round(peak_equity, 2) from control.bot_state) as peak_equity,
+  (select string_agg(bot || ': ' || case when kill_switch then 'ON (' || reason || ')' else 'off' end, E'\n' order by bot)
+     from control.bot_state) as kill_switches,
   (select count(*) from control.kill_switch_log where action = 'trip' and ts > now() - interval '24 hours') as trips_24h,
   (select count(*) from analyst.vetoes where created_at > now() - interval '24 hours') as vetoes_24h,
   (select string_agg(pair || ': ' || reason, E'\n') from analyst.vetoes where created_at > now() - interval '24 hours') as veto_list,
@@ -60,9 +59,9 @@ const t = $('Trades today').first().json;      // rename to match your node name
 const s = $input.first().json;
 const lines = [
   `Tradeline daily report`,
-  `Closed today: ${t.closed_today} (${t.wins_today} wins), P&L ${Number(t.pnl_today).toFixed(2)} USDT`,
+  `momentum, closed today: ${t.closed_today} (${t.wins_today} wins), P&L ${Number(t.pnl_today).toFixed(2)} USDT`,
   `Open now: ${t.open_now}. All-time P&L ${Number(t.pnl_all_time).toFixed(2)} USDT`,
-  `Kill switch: ${s.kill_switch ? 'ON (' + s.kill_reason + ')' : 'off'}. Trips in 24h: ${s.trips_24h}`,
+  `Kill switches (trips in 24h: ${s.trips_24h}):\n${s.kill_switches}`,
   `AI vetoes in 24h: ${s.vetoes_24h}` + (s.veto_list ? `\n${s.veto_list}` : ''),
   `News items in 24h: ${s.news_items_24h}` + (s.stale_sources ? `. Stale sources: ${s.stale_sources}` : ''),
   `Blackouts next 24h:` + (s.blackouts_next_24h ? `\n${s.blackouts_next_24h}` : ' none'),
