@@ -128,7 +128,8 @@ retire: stop its service too; its entries stay blocked).
 
 To give `momentum` its own keys: create a Bybit sub-account and API key, and a second Telegram bot with
 @BotFather (two Freqtrades can't share one token). Put them in `freqtrade/user_data/bots/momentum/secrets.json`,
-set `telegram.enabled` to `true` there (and `dry_run` to `false` for Bybit demo trading, like `nnfx`), then
+set `telegram.enabled` to `true` there, and for Bybit demo trading `dry_run` to `false` and `demo_trading` to
+`true` (like `nnfx`; Freqtrade refuses `demo_trading` in a dry run), then
 `docker compose restart freqtrade-momentum`. Until then it runs as a dry run with Telegram off.
 
 To add another bot: a migration that inserts its `control.bots` row, a `freqtrade-<slug>` service in
