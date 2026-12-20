@@ -54,35 +54,37 @@ services:
   # secrets (its own Bybit sub-account and Telegram bot), log file and FreqUI port, and obeys its own kill
   # switch (TRADELINE_BOT = its slug). 700 MB each (FT_MEM_LIMIT in .env); raise it after moving to a
   # bigger server.
+  # Bot nnfx: the original service (database `freqtrade`, the main secrets.json, FreqUI on 8080).
   freqtrade:
     <<: *freqtrade
     environment:
       PG_GUARD_DSN: postgresql://guard:${PG_GUARD_PASSWORD}@postgres:5432/trading
-      TRADELINE_BOT: momentum
+      TRADELINE_BOT: nnfx
     command: >
       trade
       --config user_data/config.json
       --config user_data/secrets.json
-      --strategy TradelineStrategy
-      --logfile user_data/logs/freqtrade-momentum.log
+      --strategy TradelineNNFX
+      --logfile user_data/logs/freqtrade-nnfx.log
       --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade
     ports:
       - "127.0.0.1:8080:8080"   # FreqUI / REST API, reached only through the tunnel
 
-  freqtrade-nnfx:
+  # Bot momentum.
+  freqtrade-momentum:
     <<: *freqtrade
     environment:
       PG_GUARD_DSN: postgresql://guard:${PG_GUARD_PASSWORD}@postgres:5432/trading
-      TRADELINE_BOT: nnfx
-    # Not the main secrets.json: that one holds momentum's Bybit key and Telegram token.
+      TRADELINE_BOT: momentum
+    # Not the main secrets.json: that one holds nnfx's Bybit key and Telegram token.
     command: >
       trade
       --config user_data/config.json
-      --config user_data/bots/nnfx/config.json
-      --config user_data/bots/nnfx/secrets.json
-      --strategy TradelineNNFX
-      --logfile user_data/logs/freqtrade-nnfx.log
-      --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade_nnfx
+      --config user_data/bots/momentum/config.json
+      --config user_data/bots/momentum/secrets.json
+      --strategy TradelineStrategy
+      --logfile user_data/logs/freqtrade-momentum.log
+      --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade_momentum
     ports:
       - "127.0.0.1:8083:8080"   # its FreqUI / REST API, reached only through the tunnel
 

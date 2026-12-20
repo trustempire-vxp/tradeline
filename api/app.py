@@ -19,7 +19,7 @@ Routes (interactive docs at /docs, schema at /openapi.json for client generation
   GET /v1/news/stories/{id}       no auth; one story with its source articles
   GET /v1/news/events             no auth; economic calendar for a date range, with no-entry blackouts
 
-Old paths, first bot only (`momentum`, database `freqtrade`): the same as /v1/bots/momentum/...; removed once
+Old paths, the original bot only (`nnfx`, database `freqtrade`): the same as /v1/bots/nnfx/...; removed once
 the app uses /v1/bots/{slug}:
   GET /v1/trades, /v1/trades/summary, /v1/trades/{id}, /v1/orders
 
@@ -52,7 +52,7 @@ from psycopg_pool import ConnectionPool
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("api")
 
-FREQTRADE_DSN = os.environ["FREQTRADE_DSN"]  # the first bot's database; other bots differ only in dbname
+FREQTRADE_DSN = os.environ["FREQTRADE_DSN"]  # database `freqtrade` (bot nnfx); other bots differ only in dbname
 TRADING_DSN = os.environ.get("TRADING_DSN", "").strip()  # news + bot registry; /v1/news/* and /v1/bots* need it
 API_TOKEN = os.environ.get("API_TOKEN", "").strip()
 CORS_ORIGINS = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
@@ -353,7 +353,7 @@ def health() -> dict:
 
 
 # Helpers that answer for one bot's database. The routes at the end of this section call them for the
-# first bot (original paths) or for the bot named in /v1/bots/{slug}/...
+# original bot (original paths) or for the bot named in /v1/bots/{slug}/...
 
 def trades_page(db: ConnectionPool, f: Filters, limit: int, offset: int, sort: Sort) -> dict:
     where, params = f.where()
@@ -657,8 +657,8 @@ def list_bots() -> dict:
 
 
 # ---------- trade and order routes ----------
-# /v1/bots/{slug}/... serve any listed bot. The original paths (/v1/trades*, /v1/orders) serve the first bot,
-# whose database is FREQTRADE_DSN's, and stay until every app build uses the per-bot paths.
+# /v1/bots/{slug}/... serve any listed bot. The original paths (/v1/trades*, /v1/orders) serve the original bot
+# (nnfx), whose database is FREQTRADE_DSN's (`freqtrade`), and stay until every app build uses the per-bot paths.
 
 Limit = Annotated[int, Query(ge=1, le=200)]
 Offset = Annotated[int, Query(ge=0)]
@@ -696,26 +696,26 @@ def list_bot_orders(db: BotDb, f: Annotated[OrderFilters, Depends()], limit: Lim
 @app.get("/v1/trades", tags=["trades"], dependencies=[Auth])
 def list_trades(f: Annotated[Filters, Depends()], limit: Limit = 50, offset: Offset = 0,
                 sort: TradeSort = Sort.newest) -> dict:
-    """The first bot's trades; same as /v1/bots/{slug}/trades for it."""
+    """The original bot's trades; same as /v1/bots/{slug}/trades for it."""
     return trades_page(pool, f, limit, offset, sort)
 
 
 @app.get("/v1/trades/summary", tags=["trades"], dependencies=[Auth])
 def first_bot_trades_summary(f: Annotated[Filters, Depends()]) -> dict:
-    """The first bot's summary; same as /v1/bots/{slug}/trades/summary for it."""
+    """The original bot's summary; same as /v1/bots/{slug}/trades/summary for it."""
     return trades_summary(pool, f)
 
 
 @app.get("/v1/trades/{trade_id}", tags=["trades"], dependencies=[Auth])
 def get_trade(trade_id: TradeId) -> dict:
-    """One of the first bot's trades; same as /v1/bots/{slug}/trades/{trade_id} for it."""
+    """One of the original bot's trades; same as /v1/bots/{slug}/trades/{trade_id} for it."""
     return trade_detail(pool, trade_id)
 
 
 @app.get("/v1/orders", tags=["orders"], dependencies=[Auth])
 def list_orders(f: Annotated[OrderFilters, Depends()], limit: Limit = 50, offset: Offset = 0,
                 sort: OrderSort = Sort.newest) -> dict:
-    """The first bot's orders; same as /v1/bots/{slug}/orders for it."""
+    """The original bot's orders; same as /v1/bots/{slug}/orders for it."""
     return orders_page(pool, f, limit, offset, sort)
 
 

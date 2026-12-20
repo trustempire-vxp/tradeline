@@ -19,7 +19,9 @@ CREATE TABLE control.bots (
 
 GRANT SELECT ON control.bots TO reporter;
 
--- The first bot: the Freqtrade that already runs, database `freqtrade`, still in dry run.
+-- Momentum Rotation. Its Freqtrade (service freqtrade-momentum) starts with an empty database,
+-- `freqtrade_momentum`, which db/init/02-bots.sh creates. The Freqtrade that already ran (database `freqtrade`)
+-- trades TradelineNNFX and becomes bot nnfx in 002.
 INSERT INTO control.bots (slug, name, strategy, summary, description, risk_note, freqtrade_db, live, sort)
 VALUES (
   'momentum',
@@ -34,7 +36,7 @@ VALUES (
   'market moves and when the AI news analyst vetoes them.',
   'Past results do not guarantee future returns, and trading crypto futures can lose money. '
   'Trade Centar shows information, not financial advice.',
-  'freqtrade',
+  'freqtrade_momentum',
   false,
-  10
+  20
 );

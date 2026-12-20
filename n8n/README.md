@@ -59,7 +59,7 @@ const t = $('Trades today').first().json;      // rename to match your node name
 const s = $input.first().json;
 const lines = [
   `Tradeline daily report`,
-  `momentum, closed today: ${t.closed_today} (${t.wins_today} wins), P&L ${Number(t.pnl_today).toFixed(2)} USDT`,
+  `nnfx, closed today: ${t.closed_today} (${t.wins_today} wins), P&L ${Number(t.pnl_today).toFixed(2)} USDT`,
   `Open now: ${t.open_now}. All-time P&L ${Number(t.pnl_all_time).toFixed(2)} USDT`,
   `Kill switches (trips in 24h: ${s.trips_24h}):\n${s.kill_switches}`,
   `AI vetoes in 24h: ${s.vetoes_24h}` + (s.veto_list ? `\n${s.veto_list}` : ''),
