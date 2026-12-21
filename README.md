@@ -42,13 +42,75 @@ phishing. `trade.` and `n8n.` stay behind Cloudflare Access.
 
 `api` serves Freqtrade's trades and the collected market news as JSON. It reads the `freqtrade` and
 `trading` databases with the read-only `reporter` role, so it can't place, change or close anything.
-Every route except `/v1/health` and `/v1/news/*` needs the header `Authorization: Bearer <API_TOKEN>`
-(`bin/gen-secrets` generates `API_TOKEN` in `.env`). News is public because it is free in the app.
+
+Who may call what:
+
+- `/v1/health` and `/v1/news/*`: anyone. News is free in the app.
+- Everything else: a signed-in app user (`Authorization: Bearer <access token from /v1/auth/*>`) or the shared
+  `API_TOKEN` (`bin/gen-secrets` puts it in `.env`; older app builds and your own curl calls), which sees everything.
+- A user sees every trade and order of the bots they subscribe to (`control.entitlements`, see "Subscriptions"
+  below). Of the other bots they see one trade in five (the trade id is divisible by 5) and its orders. The rest
+  come back with `locked: true` and only id, status and dates; the `pair`, `side` and `purpose` filters, a locked
+  trade's detail, the summary's `from`/`to` range and its `profit_abs` need a subscription (403
+  `subscription_required`; a narrow range would give away one locked trade's result).
+- The old paths without `/bots/{slug}` (`/v1/trades*`, `/v1/orders`) take only `API_TOKEN`.
 
 Expose it with a tunnel public hostname such as `api.tradecentar.com` -> `http://localhost:8082`. Keep it
 **out** of Cloudflare Access: the phone apps can't pass an Access login, the bearer token protects it instead.
-For the web app, add a line `API_CORS_ORIGINS=https://app.yourdomain.com` (comma separated) to `.env`; the phone apps
-don't need it.
+For the web app, add a line `API_CORS_ORIGINS=https://tradecentar.com` (comma separated; add
+`http://localhost:8080` for local development) to `.env`; the phone apps don't need it.
+
+### Sign-in (Supabase Auth)
+
+Users sign in with a 6-digit code sent to their email; the first sign-in creates the account. The API talks to
+Supabase for the app, so the Supabase keys stay on the server. Set up once:
+
+1. Create a Supabase project. In Authentication: keep the Email provider on, turn "Confirm email" off, set the
+   email OTP length to 6, and change both the **Magic Link** and the **Confirm signup** email templates to show
+   the code, `{{ .Token }}`, instead of a link (a brand-new address may get the signup one). Test with an address
+   that has never signed in, too.
+2. Add a custom SMTP sender (Authentication -> Emails). Supabase's built-in sender only mails the project's own
+   team and allows very few emails per hour, so real users would get no code.
+3. Check Authentication -> Rate Limits: every request reaches Supabase from this server's one address, so raise
+   the limits for token verifications and refreshes (the API applies its own per-user limits in front).
+4. Add to `.env`, then `bin/migrate && docker compose up -d --build api` (the first time: the image must be rebuilt
+   for the new code; later env-only changes need just `docker compose up -d api`):
+   ```
+   SUPABASE_URL=https://<project>.supabase.co
+   SUPABASE_ANON_KEY=<anon or publishable key>
+   ```
+   If the project still signs tokens with the legacy JWT secret (Settings -> JWT Keys shows no signing keys),
+   also add `SUPABASE_JWT_SECRET=<that secret>`. Without `SUPABASE_URL`/`SUPABASE_ANON_KEY` sign-in answers 503
+   and everything else keeps working.
+
+| Route | Does |
+|---|---|
+| `POST /v1/auth/email/code` `{"email", "name"?, "terms_accepted"?}` | emails a code (204). One per email per minute, 10 per address per hour (429 `rate_limited`) |
+| `POST /v1/auth/email/verify` `{"email", "code", "refresh": "body"\|"cookie"}` | `{"data": {"access_token", "expires_at", "user", "refresh_token"?}}`; wrong or expired code: 401 `invalid_code`; after 5 wrong codes for an email in 10 minutes, or 30 tries from one address: 429 |
+| `POST /v1/auth/refresh` `{"refresh_token"?}` | a new access token from the refresh token, or from the cookie when none is sent; 401 `no_session` / `session_expired`; 60 per address per 10 minutes |
+| `POST /v1/auth/logout` | ends the session (send the access token as Bearer) and clears the cookie (204) |
+| `GET /v1/me` | `{"data": {"id", "email", "name", "entitled_bots": [slug]}}` |
+
+The phone apps keep the refresh token in the device's secure store (`"refresh": "body"`). The web app asks for
+`"refresh": "cookie"`: the API puts it in the `tc_refresh` cookie (HttpOnly, Secure, `SameSite=Lax`, path
+`/v1/auth`), which page scripts can't read. A Lax cookie only works when the web app is on the API's site
+(`tradecentar.com` and `api.tradecentar.com`). For a web app served from `http://localhost` against a dev API, set
+`AUTH_COOKIE_SAMESITE=none` there (Chrome accepts it, Safari doesn't); never on the production API.
+
+### Subscriptions
+
+`control.entitlements` (database `trading`) lists who subscribes to which bot. Until in-app purchases exist, add
+rows by hand. The user id is shown in Supabase (Authentication -> Users) and by `GET /v1/me`:
+
+```bash
+docker compose exec postgres psql -U postgres -d trading -c \
+  "insert into control.entitlements (user_id, bot_slug, note) values ('<user uuid>', 'nnfx', 'tester')"
+# with an end date: ..., expires_at) values (..., '2027-01-31')
+docker compose exec postgres psql -U postgres -d trading -c \
+  "delete from control.entitlements where user_id = '<user uuid>' and bot_slug = 'nnfx'"
+```
+
+The API rereads a user's entitlements every 30 seconds.
 
 | Route | Returns |
 |---|---|
@@ -58,7 +120,7 @@ don't need it.
 | `GET /v1/guides`, `/v1/guides/{slug}` | educational guides from the Markdown files in `guides/` (see `guides/README.md`) |
 | `GET /v1/orders` | orders across all trades, newest first, each with its trade's `trade_id`, `pair`, `trade_side`, `leverage` |
 | `GET /v1/bots` | the trading bots from `control.bots`: name, strategy, summary, description, risk note, `live` (false = dry run) and teaser `stats` (closed and active trades, win rate, average profit %, first trade; no amounts) |
-| `GET /v1/bots/{slug}/trades`, `/trades/summary`, `/trades/{id}`, `/orders` | the same as the routes above, for one bot. The routes without `/bots/{slug}` serve the original bot (`nnfx`, database `freqtrade`) and stay until the app uses the per-bot paths |
+| `GET /v1/bots/{slug}/trades`, `/trades/summary`, `/trades/{id}`, `/orders` | the same as the routes above, for one bot, with `locked` on every trade and order (see "Who may call what"). The routes without `/bots/{slug}` serve the original bot (`nnfx`, database `freqtrade`), take only `API_TOKEN` and stay until no app build uses them |
 | `GET /v1/news/stories` | market stories, newest first, duplicates left out; `category` = `crypto`, `economy`, `geopolitics` or `us_politics`; `limit` (1-200, default 20), `offset` (no token) |
 | `GET /v1/news/stories/{id}` | one story with its source articles (`items`), including those of merged duplicates (no token) |
 | `GET /v1/news/events?from=&to=` | economic calendar for UTC days `from`..`to` (inclusive, at most 31 days), each event with its no-entry `blackout`, plus the `active_blackout` right now (no token) |
@@ -94,6 +156,13 @@ before fees (null if Bybit doesn't answer). Times are UTC with a `Z`; percentage
 On an existing server: `git pull`, run `bin/gen-secrets` (it adds `API_TOKEN` and keeps everything else),
 then `bin/migrate && docker compose up -d --build` (applies new database changes from `db/init/migrations/`
 and rebuilds what reads them).
+
+Tests for sign-in and access (no database or Supabase needed), from the repo root:
+
+```bash
+python3 -m venv /tmp/apivenv && /tmp/apivenv/bin/pip install -r api/requirements.txt httpx pytest
+/tmp/apivenv/bin/python -m pytest api
+```
 
 ### Bots
 

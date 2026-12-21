@@ -2,25 +2,40 @@
 Tradeline API: read-only JSON over HTTP for the mobile/web app.
 
 Reads each bot's Freqtrade `trades` and `orders` tables (one database per bot, listed in
-control.bots), the news collector's tables and the bot registry (database `trading`) with the read-only
-`reporter` role. It cannot place, change or close a trade. Every route except /v1/health and
-/v1/news/* needs `Authorization: Bearer <API_TOKEN>`.
+control.bots), the news collector's tables, the bot registry and the entitlements (database `trading`) with the
+read-only `reporter` role. It cannot place, change or close a trade.
+
+Who may call what:
+  - News and health: anyone.
+  - Everything else: a signed-in user (`Authorization: Bearer <Supabase access token>`) or the service token
+    (`Bearer <API_TOKEN>`, older app builds and ops), which sees everything.
+  - A user sees every trade and order of the bots in their entitlements (control.entitlements). Of the other bots
+    they see one trade in five (trade id divisible by 5) and its orders; the rest come back with `locked: true` and
+    their details set to null, and filters that would reveal them (pair, side, purpose) answer 403.
+
+Sign-in is a 6-digit email code. The API calls Supabase Auth for the app, so the app never needs Supabase keys.
+The phone apps keep the refresh token themselves; the web app gets it as an HttpOnly cookie (tc_refresh).
 
 Routes (interactive docs at /docs, schema at /openapi.json for client generation):
-  GET /v1/health                  no auth; 200 when the database answers
-  GET /v1/bots                    the trading bots: strategy, description, live or demo, teaser numbers
-  GET /v1/bots/{slug}/trades              one bot's trades, filtered and paginated
-  GET /v1/bots/{slug}/trades/summary      counts and P&L for the same filters
-  GET /v1/bots/{slug}/trades/{id}         one trade with its orders
-  GET /v1/bots/{slug}/orders              the bot's orders across all its trades, filtered and paginated
-  GET /v1/guides                  educational guides (Markdown files in guides/), without their text
-  GET /v1/guides/{slug}           one guide with its Markdown text
-  GET /v1/news/stories            no auth; market stories, newest first, filtered and paginated
-  GET /v1/news/stories/{id}       no auth; one story with its source articles
-  GET /v1/news/events             no auth; economic calendar for a date range, with no-entry blackouts
+  GET  /v1/health                  no auth; 200 when the database answers
+  POST /v1/auth/email/code         no auth; emails a sign-in code (creates the account on first use)
+  POST /v1/auth/email/verify       no auth; checks the code, returns an access token (+ refresh token or cookie)
+  POST /v1/auth/refresh            no auth; a new access token from the refresh token or cookie
+  POST /v1/auth/logout             ends the session and clears the cookie
+  GET  /v1/me                      the signed-in user and the bots they are subscribed to
+  GET  /v1/bots                    the trading bots: strategy, description, live or demo, teaser numbers
+  GET  /v1/bots/{slug}/trades              one bot's trades, filtered and paginated
+  GET  /v1/bots/{slug}/trades/summary      counts and P&L for the same filters (no amounts without a subscription)
+  GET  /v1/bots/{slug}/trades/{id}         one trade with its orders
+  GET  /v1/bots/{slug}/orders              the bot's orders across all its trades, filtered and paginated
+  GET  /v1/guides                  educational guides (Markdown files in guides/), without their text
+  GET  /v1/guides/{slug}           one guide with its Markdown text
+  GET  /v1/news/stories            no auth; market stories, newest first, filtered and paginated
+  GET  /v1/news/stories/{id}       no auth; one story with its source articles
+  GET  /v1/news/events             no auth; economic calendar for a date range, with no-entry blackouts
 
-Old paths, the original bot only (`nnfx`, database `freqtrade`): the same as /v1/bots/nnfx/...; removed once
-the app uses /v1/bots/{slug}:
+Old paths, the original bot only (`nnfx`, database `freqtrade`), service token only: the same as
+/v1/bots/nnfx/...; removed once no app build uses them:
   GET /v1/trades, /v1/trades/summary, /v1/trades/{id}, /v1/orders
 
 Conventions: times are ISO 8601 in UTC with a trailing Z; money is in the stake currency (USDT);
@@ -33,21 +48,24 @@ import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
+import jwt
 import psycopg
 import requests
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi import Path as PathParam
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
+from pydantic import BaseModel, ConfigDict, Field
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("api")
@@ -61,8 +79,36 @@ PRICE_TTL = 15  # seconds a Bybit price snapshot is reused for open-trade P&L
 REGISTRY_TTL = 30  # seconds the bot list from control.bots is reused
 STATS_TTL = 60  # seconds a bot's teaser numbers are reused
 
+# Sign-in (Supabase Auth). Without SUPABASE_URL and SUPABASE_ANON_KEY the /v1/auth/* routes answer 503 and user
+# tokens are refused; news and the service token keep working, so the API can be updated before Supabase is set up.
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "").strip()  # anon or publishable key; stays on the server
+# Only for a Supabase project still signing tokens with the legacy shared secret (HS256). Projects on the newer
+# asymmetric signing keys are verified with the public keys from Supabase (JWKS) and leave this empty.
+SUPABASE_JWT_SECRET = os.environ.get("SUPABASE_JWT_SECRET", "").strip()
+AUTH_ENABLED = bool(SUPABASE_URL and SUPABASE_ANON_KEY)
+# The web app's refresh-token cookie. Lax works when the web app is on the API's site (tradecentar.com and
+# api.tradecentar.com); a dev server reached from http://localhost needs `none` (Chrome only, Safari drops it).
+AUTH_COOKIE_SAMESITE = os.environ.get("AUTH_COOKIE_SAMESITE", "lax").strip().lower()
+REFRESH_COOKIE = "tc_refresh"
+REFRESH_COOKIE_PATH = "/v1/auth"
+REFRESH_COOKIE_MAX_AGE = 30 * 24 * 3600  # seconds; Supabase refresh tokens don't expire on their own
+# Rate limits (limit, window in seconds). Every call reaches Supabase from this server's one address, so its own
+# per-address limits are shared by all users: these keep one client from using them up for everyone.
+CODE_PER_EMAIL = (1, 60)  # one code per email per minute (the app shows the countdown)
+CODE_PER_IP = (10, 3600)
+VERIFY_FAILS_PER_EMAIL = (5, 600)  # wrong codes for one email before it has to wait
+VERIFY_PER_IP = (30, 600)
+REFRESH_PER_IP = (60, 600)
+ENTITLEMENTS_TTL = 30  # seconds a user's entitlements are reused
+FREE_EVERY = 5  # without a subscription, one trade in FREE_EVERY (trade id divisible by it) is readable
+
 if len(API_TOKEN) < 32:
     raise SystemExit("API_TOKEN is missing or shorter than 32 characters; run bin/gen-secrets")
+if AUTH_COOKIE_SAMESITE not in ("lax", "strict", "none"):
+    raise SystemExit("AUTH_COOKIE_SAMESITE must be lax, strict or none")
+if not AUTH_ENABLED:
+    logging.getLogger("api").warning("SUPABASE_URL / SUPABASE_ANON_KEY not set: sign-in is off")
 
 
 def read_only_pool(dsn: str) -> ConnectionPool:
@@ -118,24 +164,121 @@ app = FastAPI(title="Tradeline API", version="1.0.0", lifespan=lifespan)
 if CORS_ORIGINS:
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=CORS_ORIGINS,
-        allow_methods=["GET"],
-        allow_headers=["Authorization"],
+        allow_origins=CORS_ORIGINS,  # an explicit list: credentials (the refresh cookie) are never sent to "*"
+        allow_methods=["GET", "POST"],
+        allow_headers=["Authorization", "Content-Type"],
+        allow_credentials=True,
         max_age=600,
     )
 
 
 # ---------- auth ----------
 
-bearer = HTTPBearer(auto_error=False, description="The API_TOKEN from .env")
+bearer = HTTPBearer(auto_error=False, description="A Supabase access token from /v1/auth/*, or the API_TOKEN from .env")
 
 
-def require_token(creds: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]) -> None:
-    if creds is None or not secrets.compare_digest(creds.credentials.strip(), API_TOKEN):
-        raise HTTPException(401, "missing or wrong bearer token", headers={"WWW-Authenticate": "Bearer"})
+@dataclass(frozen=True)
+class Principal:
+    """Who is calling. `service` is the shared API_TOKEN (older app builds, ops) and sees everything."""
+    kind: Literal["service", "user"]
+    user_id: str | None = None
+    email: str | None = None
+    name: str | None = None
 
 
-Auth = Depends(require_token)
+SERVICE = Principal("service")
+_jwks = jwt.PyJWKClient(f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json", lifespan=600) if SUPABASE_URL else None
+ASYMMETRIC_ALGS = ("ES256", "RS256", "EdDSA")
+
+
+def unauthorized(detail: str = "missing or wrong bearer token") -> HTTPException:
+    return HTTPException(401, detail, headers={"WWW-Authenticate": "Bearer"})
+
+
+def verify_user_token(token: str) -> dict:
+    """The claims of a Supabase access token, or 401. Asymmetric tokens are checked against Supabase's public
+    keys (fetched once and cached), legacy HS256 tokens against SUPABASE_JWT_SECRET."""
+    if not AUTH_ENABLED or _jwks is None:
+        raise unauthorized()
+    try:
+        alg = jwt.get_unverified_header(token).get("alg")
+        if alg in ASYMMETRIC_ALGS:
+            key: Any = _jwks.get_signing_key_from_jwt(token).key
+        elif alg == "HS256" and SUPABASE_JWT_SECRET:
+            key = SUPABASE_JWT_SECRET
+        else:
+            raise jwt.InvalidAlgorithmError(f"unsupported token algorithm {alg}")
+        return jwt.decode(
+            token, key, algorithms=[alg], audience="authenticated", issuer=f"{SUPABASE_URL}/auth/v1",
+            options={"require": ["exp", "sub"]},
+        )
+    except jwt.PyJWKClientConnectionError as err:  # Supabase unreachable: not the caller's fault
+        log.warning("Supabase signing keys unavailable: %s", err)
+        raise HTTPException(503, "sign-in service unavailable")
+    except jwt.ExpiredSignatureError:
+        raise unauthorized("token expired")
+    except jwt.PyJWTError:
+        raise unauthorized()
+
+
+def principal(creds: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]) -> Principal:
+    if creds is None:
+        raise unauthorized()
+    token = creds.credentials.strip()
+    # The service token is checked first, so it never reaches the token decoder. Bytes: compare_digest refuses
+    # non-ASCII str.
+    if secrets.compare_digest(token.encode(), API_TOKEN.encode()):
+        return SERVICE
+    claims = verify_user_token(token)
+    meta = claims.get("user_metadata") or {}
+    return Principal("user", user_id=claims["sub"], email=claims.get("email"), name=meta.get("name"))
+
+
+def require_service(p: Annotated[Principal, Depends(principal)]) -> Principal:
+    if p.kind != "service":
+        raise HTTPException(403, "this path is for older app builds; use /v1/bots/{slug}/...")
+    return p
+
+
+Auth = Depends(principal)  # anyone signed in, or the service token
+ServiceOnly = Depends(require_service)
+Caller = Annotated[Principal, Depends(principal)]
+
+
+# ---------- entitlements ----------
+# control.entitlements (trading db): the bots a user subscribes to. Filled by hand until in-app purchases exist.
+
+_entitlements: dict[str, tuple[float, frozenset[str]]] = {}
+_entitlements_lock = threading.Lock()
+
+
+def entitled_bots(user_id: str) -> frozenset[str]:
+    """Slugs of the bots this user is subscribed to right now. Cached for ENTITLEMENTS_TTL seconds."""
+    with _entitlements_lock:
+        cached = _entitlements.get(user_id)
+        if cached and time.monotonic() - cached[0] < ENTITLEMENTS_TTL:
+            return cached[1]
+    if trading_pool is None:
+        return frozenset()
+    try:
+        with trading_pool.connection() as conn:
+            rows = conn.execute(
+                "select bot_slug from control.entitlements "
+                "where user_id = %s and (expires_at is null or expires_at > now())",
+                [user_id],
+            ).fetchall()
+    except psycopg.errors.UndefinedTable:
+        raise HTTPException(503, "the entitlements table does not exist yet; run bin/migrate on the server")
+    bots = frozenset(r["bot_slug"] for r in rows)
+    with _entitlements_lock:
+        if len(_entitlements) > 10_000:  # bound the cache; entries are cheap to read again
+            _entitlements.clear()
+        _entitlements[user_id] = (time.monotonic(), bots)
+    return bots
+
+
+def sees_everything(p: Principal, slug: str) -> bool:
+    return p.kind == "service" or (p.user_id is not None and slug in entitled_bots(p.user_id))
 
 
 @app.exception_handler(psycopg.errors.UndefinedTable)
@@ -352,6 +495,214 @@ def health() -> dict:
     return {"status": "ok", "time": iso(datetime.now(timezone.utc))}
 
 
+# ---------- sign-in ----------
+# A thin layer over Supabase Auth (GoTrue) so the app needs no Supabase keys. Email code only for now: the code
+# step creates the account on first use, so sign-in and sign-up are one flow. The phone apps keep the refresh token
+# in the device's secure store (`refresh: "body"`); the web app asks for `refresh: "cookie"` and never sees it.
+
+EMAIL = r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$"
+NO_STORE = {"Cache-Control": "no-store"}
+
+
+class CodeRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)  # autofill often adds a space
+    email: str = Field(max_length=254, pattern=EMAIL)
+    name: str | None = Field(None, max_length=80, description="Saved on the account when it is created")
+    terms_accepted: bool = Field(False, description="The user ticked Terms and Privacy (stored when the account is created)")
+
+
+class VerifyRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    email: str = Field(max_length=254, pattern=EMAIL)
+    code: str = Field(pattern=r"^[0-9]{6,10}$")
+    refresh: Literal["body", "cookie"] = Field(
+        "body", description="body: return the refresh token (phone apps); cookie: set it as an HttpOnly cookie (web)")
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str | None = Field(None, max_length=4096, description="Phone apps; the web app sends none (cookie)")
+
+
+_hits: dict[tuple[str, str], list[float]] = {}  # (bucket, key) -> recent times
+_rate_lock = threading.Lock()
+
+
+def client_ip(request: Request) -> str:
+    # The API is reached only through the Cloudflare tunnel, which sets CF-Connecting-IP.
+    return request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "unknown")
+
+
+def check_limit(bucket: str, key: str, rule: tuple[int, int], record: bool = True) -> None:
+    """429 `rate_limited` (with Retry-After) when `key` already has `limit` hits in the last `window` seconds;
+    otherwise records this one (unless `record` is false: the caller records failures only)."""
+    limit, window = rule
+    now = time.monotonic()
+    with _rate_lock:
+        recent = [t for t in _hits.get((bucket, key), []) if now - t < window]
+        if len(recent) >= limit:
+            raise HTTPException(429, "rate_limited", headers={"Retry-After": str(int(window - (now - recent[0])) + 1)})
+        if len(_hits) > 50_000:  # bound memory: drop keys with nothing recent
+            for k in [k for k, ts in _hits.items() if not ts or now - ts[-1] >= 3600]:
+                del _hits[k]
+        _hits[(bucket, key)] = [*recent, now] if record else recent
+
+
+def record_hit(bucket: str, key: str) -> None:
+    with _rate_lock:
+        _hits.setdefault((bucket, key), []).append(time.monotonic())
+
+
+def forget_last_hit(bucket: str, key: str) -> None:
+    with _rate_lock:
+        if _hits.get((bucket, key)):
+            _hits[(bucket, key)].pop()
+
+
+def gotrue(path: str, body: dict | None = None, *, access_token: str | None = None,
+           params: dict | None = None) -> requests.Response:
+    """POST to Supabase Auth. Its rate limit becomes 429 `rate_limited`, its outages 503; 4xx are the caller's."""
+    if not AUTH_ENABLED:
+        raise HTTPException(503, "sign-in is not configured on this server")
+    headers = {"apikey": SUPABASE_ANON_KEY}
+    if access_token:
+        headers["Authorization"] = f"Bearer {access_token}"
+    try:
+        r = requests.post(f"{SUPABASE_URL}/auth/v1{path}", json=body, params=params, headers=headers, timeout=10)
+    except requests.RequestException as err:
+        log.warning("Supabase Auth %s unreachable: %s", path, err)
+        raise HTTPException(503, "sign-in service unavailable")
+    if r.status_code == 429:
+        raise HTTPException(429, "rate_limited")
+    if r.status_code >= 500:
+        log.warning("Supabase Auth %s answered %s: %s", path, r.status_code, r.text[:300])
+        raise HTTPException(503, "sign-in service unavailable")
+    return r
+
+
+def set_refresh_cookie(resp: Response, token: str) -> None:
+    resp.set_cookie(REFRESH_COOKIE, token, max_age=REFRESH_COOKIE_MAX_AGE, path=REFRESH_COOKIE_PATH,
+                    secure=True, httponly=True, samesite=AUTH_COOKIE_SAMESITE)
+
+
+def clear_refresh_cookie(resp: Response) -> None:
+    resp.delete_cookie(REFRESH_COOKIE, path=REFRESH_COOKIE_PATH, secure=True, httponly=True,
+                       samesite=AUTH_COOKIE_SAMESITE)
+
+
+def session_response(s: dict, refresh: Literal["body", "cookie"]) -> JSONResponse:
+    """The app's view of a Supabase session: access token, its expiry, the user; the refresh token in the body
+    (phone apps) or in the cookie (web)."""
+    if not s.get("access_token") or not s.get("refresh_token"):
+        log.warning("Supabase Auth returned no session: %s", list(s))
+        raise HTTPException(503, "sign-in service unavailable")
+    user = s.get("user") or {}
+    meta = user.get("user_metadata") or {}
+    expires_at = s.get("expires_at") or int(time.time()) + int(s.get("expires_in") or 3600)
+    data: dict[str, Any] = {
+        "access_token": s["access_token"],
+        "expires_at": iso(datetime.fromtimestamp(int(expires_at), timezone.utc)),
+        "user": {"id": user.get("id"), "email": user.get("email"), "name": meta.get("name")},
+    }
+    if refresh == "body":
+        data["refresh_token"] = s["refresh_token"]
+    resp = JSONResponse({"data": data}, headers=NO_STORE)
+    if refresh == "cookie":
+        set_refresh_cookie(resp, s["refresh_token"])
+    return resp
+
+
+@app.post("/v1/auth/email/code", tags=["auth"], status_code=204, response_class=Response)
+def send_code(body: CodeRequest, request: Request) -> Response:
+    """Emails a sign-in code. A new email gets an account (with `name` and the terms consent). 429 `rate_limited`
+    when asked again within a minute; 422 `invalid_email` when Supabase refuses the address."""
+    email = body.email.strip().lower()
+    check_limit("code-email", email, CODE_PER_EMAIL)
+    try:
+        check_limit("code-ip", client_ip(request), CODE_PER_IP)
+    except HTTPException:
+        forget_last_hit("code-email", email)
+        raise
+    data: dict[str, Any] = {}
+    if body.name and body.name.strip():
+        data["name"] = body.name.strip()
+    if body.terms_accepted:
+        data["terms_accepted_at"] = iso(datetime.now(timezone.utc))
+    try:
+        r = gotrue("/otp", {"email": email, "create_user": True, "data": data})
+    except HTTPException:
+        forget_last_hit("code-email", email)  # not sent: let the user try again at once
+        raise
+    if r.status_code >= 400:
+        log.info("Supabase refused a code for an address: %s %s", r.status_code, r.text[:200])
+        forget_last_hit("code-email", email)
+        raise HTTPException(422, "invalid_email")
+    return Response(status_code=204, headers=NO_STORE)
+
+
+@app.post("/v1/auth/email/verify", tags=["auth"])
+def verify_code(body: VerifyRequest, request: Request) -> JSONResponse:
+    """Checks the emailed code and starts a session. 401 `invalid_code` when it is wrong or expired; 429
+    `rate_limited` after 5 wrong codes for the email in 10 minutes (or too many tries from one address)."""
+    email = body.email.strip().lower()
+    check_limit("verify-fail", email, VERIFY_FAILS_PER_EMAIL, record=False)
+    check_limit("verify-ip", client_ip(request), VERIFY_PER_IP)
+    r = gotrue("/verify", {"type": "email", "email": email, "token": body.code})
+    if r.status_code >= 400:
+        record_hit("verify-fail", email)
+        raise HTTPException(401, "invalid_code")
+    return session_response(r.json(), body.refresh)
+
+
+@app.post("/v1/auth/refresh", tags=["auth"])
+def refresh_session(request: Request, body: RefreshRequest | None = None) -> JSONResponse:
+    """A new access token. Phone apps send their refresh token; the web app sends none and the cookie is used (and
+    replaced). 401 `no_session` without either, 401 `session_expired` when Supabase refuses it: only these sign the
+    user out; 429 and 503 are temporary, keep the session and try again later."""
+    check_limit("refresh-ip", client_ip(request), REFRESH_PER_IP)
+    from_body = body.refresh_token if body and body.refresh_token else None
+    token = from_body or request.cookies.get(REFRESH_COOKIE)
+    mode: Literal["body", "cookie"] = "body" if from_body else "cookie"
+    if not token:
+        raise HTTPException(401, "no_session")
+    r = gotrue("/token", {"refresh_token": token}, params={"grant_type": "refresh_token"})
+    if r.status_code >= 400:
+        resp = JSONResponse({"detail": "session_expired"}, status_code=401, headers=NO_STORE)
+        if mode == "cookie":
+            clear_refresh_cookie(resp)
+        return resp
+    return session_response(r.json(), mode)
+
+
+@app.post("/v1/auth/logout", tags=["auth"], status_code=204, response_class=Response)
+def logout(creds: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]) -> Response:
+    """Ends this device's session at Supabase (with the access token, when sent) and clears the web cookie.
+    Always 204: the app signs out locally either way."""
+    token = creds.credentials.strip() if creds else ""
+    if token and AUTH_ENABLED and not secrets.compare_digest(token.encode(), API_TOKEN.encode()):
+        try:
+            gotrue("/logout", access_token=token, params={"scope": "local"})
+        except HTTPException as err:
+            log.info("Supabase logout failed (%s); clearing the cookie anyway", err.detail)
+    resp = Response(status_code=204, headers=NO_STORE)
+    clear_refresh_cookie(resp)
+    return resp
+
+
+@app.get("/v1/me", tags=["auth"])
+def me(p: Caller) -> dict:
+    """The signed-in user and the slugs of the bots they are subscribed to (every trade and order readable)."""
+    if p.kind != "user" or p.user_id is None:
+        raise HTTPException(403, "the service token has no user")
+    return {
+        "data": {
+            "id": p.user_id,
+            "email": p.email,
+            "name": p.name,
+            "entitled_bots": sorted(entitled_bots(p.user_id)),
+        },
+    }
+
+
 # Helpers that answer for one bot's database. The routes at the end of this section call them for the
 # original bot (original paths) or for the bot named in /v1/bots/{slug}/...
 
@@ -555,6 +906,36 @@ def orders_page(db: ConnectionPool, f: OrderFilters, limit: int, offset: int, so
     }
 
 
+# ---------- free tier ----------
+# Without a subscription to a bot, a signed-in user sees one of its trades in FREE_EVERY: the ones whose id is
+# divisible by it, with their orders. The same trade is always free, whatever the filter, sort or page, so
+# re-filtering can't unlock more. The other rows keep only what the list needs to lay them out; the rest is null.
+
+TRADE_KEPT_WHEN_LOCKED = ("id", "status", "opened_at", "closed_at")
+# Not `purpose`: Freqtrade names a short's entry "sell", so it would give the direction away.
+ORDER_KEPT_WHEN_LOCKED = ("id", "trade_id", "status", "created_at", "filled_at")
+
+
+def is_free(trade_id: int) -> bool:
+    return trade_id % FREE_EVERY == 0
+
+
+def with_lock(item: dict, trade_id: int, full: bool, kept: tuple[str, ...]) -> dict:
+    if full or is_free(trade_id):
+        return {**item, "locked": False}
+    return {**{k: (v if k in kept else None) for k, v in item.items()}, "locked": True}
+
+
+def subscription_required() -> HTTPException:
+    return HTTPException(403, "subscription_required")
+
+
+def refuse_revealing_filters(full: bool, pair: str | None, side: Any, purpose: Any = None) -> None:
+    """Pair, side and purpose filters would reveal what the locked rows hide (which coin, which direction)."""
+    if not full and (pair or side or purpose):
+        raise subscription_required()
+
+
 # ---------- bots ----------
 # One row per trading bot in control.bots (trading db, written by db/init/migrations). Each bot runs its own
 # Freqtrade with its own database (`freqtrade_db`); the API reads it with the same read-only role.
@@ -584,15 +965,22 @@ def registry() -> dict[str, dict]:
         return _registry
 
 
-def bot_db(slug: Annotated[str, PathParam(pattern=BOT_SLUG, description="Bot id from /v1/bots, e.g. momentum")],
-           ) -> ConnectionPool:
+@dataclass(frozen=True)
+class BotAccess:
+    db: ConnectionPool
+    full: bool  # subscribed (or the service token): every row readable
+
+
+def bot_access(p: Caller,
+               slug: Annotated[str, PathParam(pattern=BOT_SLUG, description="Bot id from /v1/bots, e.g. momentum")],
+               ) -> BotAccess:
     bot = registry().get(slug)
     if bot is None or not bot["public"]:
         raise HTTPException(404, "bot not found")
-    return bot_pool(bot["freqtrade_db"])
+    return BotAccess(bot_pool(bot["freqtrade_db"]), sees_everything(p, slug))
 
 
-BotDb = Annotated[ConnectionPool, Depends(bot_db)]
+Bot = Annotated[BotAccess, Depends(bot_access)]
 
 
 _stats: dict[str, tuple[float, dict | None]] = {}
@@ -667,52 +1055,76 @@ OrderSort = Annotated[Sort, Query(description="By creation time; ties broken by 
 TradeId = Annotated[int, PathParam(ge=1, le=2_147_483_647)]
 
 
-@app.get("/v1/bots/{slug}/trades", tags=["bots"], dependencies=[Auth])
-def list_bot_trades(db: BotDb, f: Annotated[Filters, Depends()], limit: Limit = 50, offset: Offset = 0,
+@app.get("/v1/bots/{slug}/trades", tags=["bots"])
+def list_bot_trades(bot: Bot, f: Annotated[Filters, Depends()], limit: Limit = 50, offset: Offset = 0,
                     sort: TradeSort = Sort.newest) -> dict:
-    """One bot's trades, filtered and paginated."""
-    return trades_page(db, f, limit, offset, sort)
+    """One bot's trades, filtered and paginated. Every trade has `locked`: without a subscription to the bot, only
+    trades whose id is divisible by 5 are readable; the others carry only id, status and dates. The `pair` and
+    `side` filters need a subscription (403 `subscription_required`)."""
+    refuse_revealing_filters(bot.full, f.pair, f.side)
+    page = trades_page(bot.db, f, limit, offset, sort)
+    page["data"] = [with_lock(t, t["id"], bot.full, TRADE_KEPT_WHEN_LOCKED) for t in page["data"]]
+    return page
 
 
-@app.get("/v1/bots/{slug}/trades/summary", tags=["bots"], dependencies=[Auth])
-def bot_trades_summary(db: BotDb, f: Annotated[Filters, Depends()]) -> dict:
-    """Counts and P&L of one bot's trades for the same filters as its list."""
-    return trades_summary(db, f)
+@app.get("/v1/bots/{slug}/trades/summary", tags=["bots"])
+def bot_trades_summary(bot: Bot, f: Annotated[Filters, Depends()]) -> dict:
+    """Counts and P&L of one bot's trades for the same filters as its list. Without a subscription: the whole
+    history only (no `pair`, `side`, `from` or `to`: a narrow range would give away one locked trade's result) and
+    counts and percentages only (`profit_abs` null)."""
+    refuse_revealing_filters(bot.full, f.pair, f.side)
+    if not bot.full and (f.from_ or f.to):
+        raise subscription_required()
+    summary = trades_summary(bot.db, f)
+    if not bot.full:
+        summary["profit_abs"] = None
+    return summary
 
 
-@app.get("/v1/bots/{slug}/trades/{trade_id}", tags=["bots"], dependencies=[Auth])
-def get_bot_trade(db: BotDb, trade_id: TradeId) -> dict:
-    """One trade of the bot, with its orders."""
-    return trade_detail(db, trade_id)
+@app.get("/v1/bots/{slug}/trades/{trade_id}", tags=["bots"])
+def get_bot_trade(bot: Bot, trade_id: TradeId) -> dict:
+    """One trade of the bot, with its orders. A locked trade answers 403 `subscription_required`."""
+    if not bot.full and not is_free(trade_id):
+        raise subscription_required()
+    detail = trade_detail(bot.db, trade_id)
+    detail["data"]["locked"] = False
+    for o in detail["data"]["orders"]:
+        o["locked"] = False
+    return detail
 
 
-@app.get("/v1/bots/{slug}/orders", tags=["bots"], dependencies=[Auth])
-def list_bot_orders(db: BotDb, f: Annotated[OrderFilters, Depends()], limit: Limit = 50, offset: Offset = 0,
+@app.get("/v1/bots/{slug}/orders", tags=["bots"])
+def list_bot_orders(bot: Bot, f: Annotated[OrderFilters, Depends()], limit: Limit = 50, offset: Offset = 0,
                     sort: OrderSort = Sort.newest) -> dict:
-    """One bot's orders across all its trades, filtered and paginated."""
-    return orders_page(db, f, limit, offset, sort)
+    """One bot's orders across all its trades, filtered and paginated. Every order has `locked`: without a
+    subscription, only the orders of free trades (id divisible by 5) are readable. The `pair`, `side` and
+    `purpose` filters need a subscription (403 `subscription_required`)."""
+    refuse_revealing_filters(bot.full, f.pair, f.side, f.purpose)
+    page = orders_page(bot.db, f, limit, offset, sort)
+    page["data"] = [with_lock(o, o["trade_id"], bot.full, ORDER_KEPT_WHEN_LOCKED) for o in page["data"]]
+    return page
 
 
-@app.get("/v1/trades", tags=["trades"], dependencies=[Auth])
+@app.get("/v1/trades", tags=["trades"], dependencies=[ServiceOnly])
 def list_trades(f: Annotated[Filters, Depends()], limit: Limit = 50, offset: Offset = 0,
                 sort: TradeSort = Sort.newest) -> dict:
     """The original bot's trades; same as /v1/bots/{slug}/trades for it."""
     return trades_page(pool, f, limit, offset, sort)
 
 
-@app.get("/v1/trades/summary", tags=["trades"], dependencies=[Auth])
+@app.get("/v1/trades/summary", tags=["trades"], dependencies=[ServiceOnly])
 def first_bot_trades_summary(f: Annotated[Filters, Depends()]) -> dict:
     """The original bot's summary; same as /v1/bots/{slug}/trades/summary for it."""
     return trades_summary(pool, f)
 
 
-@app.get("/v1/trades/{trade_id}", tags=["trades"], dependencies=[Auth])
+@app.get("/v1/trades/{trade_id}", tags=["trades"], dependencies=[ServiceOnly])
 def get_trade(trade_id: TradeId) -> dict:
     """One of the original bot's trades; same as /v1/bots/{slug}/trades/{trade_id} for it."""
     return trade_detail(pool, trade_id)
 
 
-@app.get("/v1/orders", tags=["orders"], dependencies=[Auth])
+@app.get("/v1/orders", tags=["orders"], dependencies=[ServiceOnly])
 def list_orders(f: Annotated[OrderFilters, Depends()], limit: Limit = 50, offset: Offset = 0,
                 sort: OrderSort = Sort.newest) -> dict:
     """The original bot's orders; same as /v1/bots/{slug}/orders for it."""
