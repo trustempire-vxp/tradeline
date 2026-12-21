@@ -82,8 +82,10 @@ def client(monkeypatch):
     monkeypatch.setattr(api, "_jwks", SimpleNamespace(
         get_signing_key_from_jwt=lambda _t: SimpleNamespace(key=KEY.public_key())))
     monkeypatch.setattr(api, "registry", lambda: {
-        "nnfx": {"slug": "nnfx", "public": True, "freqtrade_db": "freqtrade"},
-        "momentum": {"slug": "momentum", "public": True, "freqtrade_db": "freqtrade_momentum"},
+        "nnfx": {"slug": "nnfx", "name": "NNFX Trend", "live": False, "public": True, "freqtrade_db": "freqtrade"},
+        "momentum": {"slug": "momentum", "name": "Momentum Rotation", "live": False, "public": True,
+                     "freqtrade_db": "freqtrade_momentum"},
+        "secret": {"slug": "secret", "name": "Hidden", "live": True, "public": False, "freqtrade_db": "x"},
     })
     monkeypatch.setattr(api, "bot_pool", lambda db: db)
     monkeypatch.setattr(api, "entitled_bots", lambda uid: entitlements.get(uid, frozenset()))
@@ -128,10 +130,32 @@ def test_legacy_paths_are_service_only(client):
 
 
 def test_me(client):
+    client.entitlements[USER] = frozenset({"momentum", "nnfx", "secret"})
+    body = client.get("/v1/me", headers=auth(user_token())).json()["data"]
+    assert body == {
+        "id": USER, "email": "ana@example.com", "name": "Ana",
+        "entitled_bots": ["momentum", "nnfx", "secret"],
+        "subscriptions": [  # list order; hidden bots left out
+            {"slug": "nnfx", "name": "NNFX Trend", "live": False},
+            {"slug": "momentum", "name": "Momentum Rotation", "live": False},
+        ],
+    }
+    assert client.get("/v1/me", headers=auth(SERVICE_TOKEN)).status_code == 403
+
+
+def test_me_without_subscriptions(client):
+    body = client.get("/v1/me", headers=auth(user_token())).json()["data"]
+    assert body["entitled_bots"] == [] and body["subscriptions"] == []
+
+
+def test_me_when_the_registry_is_down(client, monkeypatch):
+    def down():
+        raise api.HTTPException(503, "registry down")
+
+    monkeypatch.setattr(api, "registry", down)
     client.entitlements[USER] = frozenset({"nnfx"})
     body = client.get("/v1/me", headers=auth(user_token())).json()["data"]
-    assert body == {"id": USER, "email": "ana@example.com", "name": "Ana", "entitled_bots": ["nnfx"]}
-    assert client.get("/v1/me", headers=auth(SERVICE_TOKEN)).status_code == 403
+    assert body["entitled_bots"] == ["nnfx"] and body["subscriptions"] is None
 
 
 # ---------- free tier ----------

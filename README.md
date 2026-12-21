@@ -89,7 +89,7 @@ Supabase for the app, so the Supabase keys stay on the server. Set up once:
 | `POST /v1/auth/email/verify` `{"email", "code", "refresh": "body"\|"cookie"}` | `{"data": {"access_token", "expires_at", "user", "refresh_token"?}}`; wrong or expired code: 401 `invalid_code`; after 5 wrong codes for an email in 10 minutes, or 30 tries from one address: 429 |
 | `POST /v1/auth/refresh` `{"refresh_token"?}` | a new access token from the refresh token, or from the cookie when none is sent; 401 `no_session` / `session_expired`; 60 per address per 10 minutes |
 | `POST /v1/auth/logout` | ends the session (send the access token as Bearer) and clears the cookie (204) |
-| `GET /v1/me` | `{"data": {"id", "email", "name", "entitled_bots": [slug]}}` |
+| `GET /v1/me` | `{"data": {"id", "email", "name", "entitled_bots": [slug], "subscriptions": [{"slug", "name", "live"}]}}`; `subscriptions` is null while the bot registry is unavailable |
 
 The phone apps keep the refresh token in the device's secure store (`"refresh": "body"`). The web app asks for
 `"refresh": "cookie"`: the API puts it in the `tc_refresh` cookie (HttpOnly, Secure, `SameSite=Lax`, path
