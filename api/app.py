@@ -690,15 +690,30 @@ def logout(creds: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)
 
 @app.get("/v1/me", tags=["auth"])
 def me(p: Caller) -> dict:
-    """The signed-in user and the slugs of the bots they are subscribed to (every trade and order readable)."""
+    """The signed-in user and the bots they are subscribed to (every trade and order readable).
+    `entitled_bots` lists the slugs; `subscriptions` adds each listed bot's name and `live` flag for display,
+    in list order, and is null while the bot registry can't answer."""
     if p.kind != "user" or p.user_id is None:
         raise HTTPException(403, "the service token has no user")
+    entitled = entitled_bots(p.user_id)
+    try:
+        bots = registry()
+    except HTTPException as err:
+        log.warning("/v1/me without bot names: %s", err.detail)
+        subscriptions = None
+    else:
+        subscriptions = [
+            {"slug": b["slug"], "name": b["name"], "live": b["live"]}
+            for b in bots.values()
+            if b["slug"] in entitled and b["public"]
+        ]
     return {
         "data": {
             "id": p.user_id,
             "email": p.email,
             "name": p.name,
-            "entitled_bots": sorted(entitled_bots(p.user_id)),
+            "entitled_bots": sorted(entitled),
+            "subscriptions": subscriptions,
         },
     }
 
