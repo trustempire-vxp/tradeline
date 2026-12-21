@@ -182,6 +182,11 @@ services:
       TRADING_DSN: postgresql://reporter:${PG_REPORTER_PASSWORD}@postgres:5432/trading
       API_TOKEN: ${API_TOKEN}
       CORS_ORIGINS: ${API_CORS_ORIGINS:-}
+      # Sign-in through Supabase Auth; without the first two, /v1/auth/* answers 503 and user tokens are refused.
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
+      SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}   # only for a project still on the legacy HS256 secret
+      AUTH_COOKIE_SAMESITE: ${AUTH_COOKIE_SAMESITE:-lax}
     volumes:
       - ./guides:/app/guides:ro   # Markdown guides; edits are live without a rebuild
     ports:
