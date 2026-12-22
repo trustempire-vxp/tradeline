@@ -41,7 +41,8 @@ phishing. `trade.` and `n8n.` stay behind Cloudflare Access.
 ## Trades API (for the app)
 
 `api` serves Freqtrade's trades and the collected market news as JSON. It reads the `freqtrade` and
-`trading` databases with the read-only `reporter` role, so it can't place, change or close anything.
+`trading` databases with the read-only `reporter` role, so it can't place, change or close anything. Its only write is
+`control.entitlements`, through the RevenueCat webhook and a role of its own (see "Subscriptions").
 
 Who may call what:
 
@@ -99,8 +100,29 @@ The phone apps keep the refresh token in the device's secure store (`"refresh": 
 
 ### Subscriptions
 
-`control.entitlements` (database `trading`) lists who subscribes to which bot. Until in-app purchases exist, add
-rows by hand. The user id is shown in Supabase (Authentication -> Users) and by `GET /v1/me`:
+`control.entitlements` (database `trading`) lists who subscribes to which bot. Two sources fill it:
+
+- **RevenueCat** (`source = 'revenuecat'`): `POST /v1/webhooks/revenuecat`. RevenueCat handles the App Store, Google
+  Play and Stripe and calls this route when something changes. The API then asks RevenueCat for that customer's current
+  subscriptions and stores them, so renewals, refunds, grace periods and transfers need no special handling.
+- **By hand** (`source = 'manual'`), for testers and gifts. The webhook never ends these; a purchase that lasts longer
+  replaces one with an end date.
+
+Turn the webhook on (it answers 503 until then):
+
+1. On the server: `git pull && bin/gen-secrets && bin/migrate`. This adds two generated values to `.env` and creates the
+   `billing` database role, which can write `control.entitlements` and nothing else. Postgres isn't restarted.
+2. In RevenueCat, create a **secret** API key (REST API **v1**) and add it to `.env` as `REVENUECAT_SECRET_KEY=sk_...`.
+   It must never go into an app.
+3. `docker compose up -d --build api`
+4. In RevenueCat, Integrations -> Webhooks (part of their Pro plan, free below $2,500 tracked revenue a month): URL `https://api.tradecentar.com/v1/webhooks/revenuecat`,
+   authorization header = the value of `REVENUECAT_WEBHOOK_TOKEN` from `.env`, production and sandbox events. "Send test
+   event" must answer 200.
+
+Test purchases cost nothing, so they unlock a bot only for the user ids in `REVENUECAT_SANDBOX_USERS` (comma separated,
+in `.env`; then `docker compose up -d api`). `docker compose logs api | grep -i revenuecat` shows the events and problems.
+
+To add rows by hand: the user id is shown in Supabase (Authentication -> Users) and by `GET /v1/me`:
 
 ```bash
 docker compose exec postgres psql -U postgres -d trading -c \
@@ -157,7 +179,7 @@ On an existing server: `git pull`, run `bin/gen-secrets` (it adds `API_TOKEN` an
 then `bin/migrate && docker compose up -d --build` (applies new database changes from `db/init/migrations/`
 and rebuilds what reads them).
 
-Tests for sign-in and access (no database or Supabase needed), from the repo root:
+Tests for sign-in, access and the webhook (no database or Supabase needed), from the repo root:
 
 ```bash
 python3 -m venv /tmp/apivenv && /tmp/apivenv/bin/pip install -r api/requirements.txt httpx pytest
