@@ -3,7 +3,8 @@ Tradeline API: read-only JSON over HTTP for the mobile/web app.
 
 Reads each bot's Freqtrade `trades` and `orders` tables (one database per bot, listed in
 control.bots), the news collector's tables, the bot registry and the entitlements (database `trading`) with the
-read-only `reporter` role. It cannot place, change or close a trade.
+read-only `reporter` role. It cannot place, change or close a trade. Its one write is the RevenueCat webhook, which
+keeps the entitlements current with a role that can write only that table.
 
 Who may call what:
   - News and health: anyone.
@@ -23,6 +24,7 @@ Routes (interactive docs at /docs, schema at /openapi.json for client generation
   POST /v1/auth/refresh            no auth; a new access token from the refresh token or cookie
   POST /v1/auth/logout             ends the session and clears the cookie
   GET  /v1/me                      the signed-in user and the bots they are subscribed to
+  POST /v1/webhooks/revenuecat     RevenueCat only (shared secret): re-reads a customer's subscriptions
   GET  /v1/bots                    the trading bots: strategy, description, live or demo, teaser numbers
   GET  /v1/bots/{slug}/trades              one bot's trades, filtered and paginated
   GET  /v1/bots/{slug}/trades/summary      counts and P&L for the same filters (no amounts without a subscription)
@@ -47,12 +49,14 @@ import re
 import secrets
 import threading
 import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 import jwt
 import psycopg
@@ -101,12 +105,26 @@ VERIFY_FAILS_PER_EMAIL = (5, 600)  # wrong codes for one email before it has to 
 VERIFY_PER_IP = (30, 600)
 REFRESH_PER_IP = (60, 600)
 ENTITLEMENTS_TTL = 30  # seconds a user's entitlements are reused
+# Subscriptions: RevenueCat calls /v1/webhooks/revenuecat, which re-reads the customer from RevenueCat and updates
+# control.entitlements. Off (503) until all three are set.
+BILLING_DSN = os.environ.get("BILLING_DSN", "").strip()  # role `billing`: may write control.entitlements only
+REVENUECAT_WEBHOOK_TOKEN = os.environ.get("REVENUECAT_WEBHOOK_TOKEN", "").strip()
+REVENUECAT_SECRET_KEY = os.environ.get("REVENUECAT_SECRET_KEY", "").strip()  # REST API v1 secret key
+BILLING_ENABLED = bool(BILLING_DSN and REVENUECAT_WEBHOOK_TOKEN and REVENUECAT_SECRET_KEY)
+# Test purchases (Stripe test cards, store sandboxes) cost nothing, so they unlock bots only for these user ids.
+REVENUECAT_SANDBOX_USERS = frozenset(
+    u.strip().lower() for u in os.environ.get("REVENUECAT_SANDBOX_USERS", "").split(",") if u.strip())
+# Kept on top of the paid period, so a renewal that is reported late doesn't lock a paying user out. A subscription
+# that really ended is cut off at once by its EXPIRATION event.
+RENEWAL_LEEWAY = timedelta(hours=1)
 FREE_EVERY = 5  # without a subscription, one trade in FREE_EVERY (trade id divisible by it) is readable
 
 if len(API_TOKEN) < 32:
     raise SystemExit("API_TOKEN is missing or shorter than 32 characters; run bin/gen-secrets")
 if AUTH_COOKIE_SAMESITE not in ("lax", "strict", "none"):
     raise SystemExit("AUTH_COOKIE_SAMESITE must be lax, strict or none")
+if REVENUECAT_WEBHOOK_TOKEN and len(REVENUECAT_WEBHOOK_TOKEN) < 32:
+    raise SystemExit("REVENUECAT_WEBHOOK_TOKEN is shorter than 32 characters; run bin/gen-secrets")
 if not AUTH_ENABLED:
     logging.getLogger("api").warning("SUPABASE_URL / SUPABASE_ANON_KEY not set: sign-in is off")
 
@@ -129,6 +147,10 @@ def read_only_pool(dsn: str) -> ConnectionPool:
 
 pool = read_only_pool(FREQTRADE_DSN)  # also serves the original single-bot routes (/v1/trades*, /v1/orders)
 trading_pool = read_only_pool(TRADING_DSN) if TRADING_DSN else None
+billing_pool = ConnectionPool(  # the only pool that can write
+    BILLING_DSN, min_size=0, max_size=1, timeout=10, open=False,
+    kwargs={"connect_timeout": 5, "options": "-c statement_timeout=5000 -c timezone=UTC"},
+) if BILLING_ENABLED else None
 DEFAULT_DB = conninfo_to_dict(FREQTRADE_DSN).get("dbname")
 _bot_pools: dict[str, ConnectionPool] = {}
 _bot_pools_lock = threading.Lock()
@@ -152,10 +174,14 @@ async def lifespan(_: FastAPI):
     pool.open(wait=False)
     if trading_pool:
         trading_pool.open(wait=False)
+    if billing_pool:
+        billing_pool.open(wait=False)
     yield
     pool.close()
     if trading_pool:
         trading_pool.close()
+    if billing_pool:
+        billing_pool.close()
     for p in _bot_pools.values():
         p.close()
 
@@ -246,7 +272,8 @@ Caller = Annotated[Principal, Depends(principal)]
 
 
 # ---------- entitlements ----------
-# control.entitlements (trading db): the bots a user subscribes to. Filled by hand until in-app purchases exist.
+# control.entitlements (trading db): the bots a user subscribes to. Filled by the RevenueCat webhook below
+# (source 'revenuecat') and by hand (source 'manual').
 
 _entitlements: dict[str, tuple[float, frozenset[str]]] = {}
 _entitlements_lock = threading.Lock()
@@ -716,6 +743,140 @@ def me(p: Caller) -> dict:
             "subscriptions": subscriptions,
         },
     }
+
+
+# ---------- subscriptions (RevenueCat webhook) ----------
+# RevenueCat talks to the App Store, Google Play and Stripe and POSTs an event here when something changes. Events
+# can repeat, come late or out of order, and a TRANSFER names no bot, so an event only says WHO changed: the
+# customer's current state is then read from RevenueCat and written as it is. That covers purchases, renewals,
+# grace periods, refunds, expirations and transfers alike. The app's user id is the RevenueCat App User ID.
+
+RC_ENTITLEMENT = "bot_"  # entitlement `bot_{slug}`
+_billing_lock = threading.Lock()  # one sync at a time, so an older answer never overwrites a newer one
+
+
+def event_users(event: dict) -> list[str]:
+    """The app's user ids named by a webhook event: the customer, and both sides of a transfer. RevenueCat's own
+    anonymous ids (`$RCAnonymousID:...`) are not users."""
+    ids: list[Any] = [event.get("app_user_id"), event.get("original_app_user_id")]
+    for key in ("aliases", "transferred_from", "transferred_to"):
+        value = event.get(key)
+        ids += value if isinstance(value, list) else []
+    users = []
+    for i in ids:
+        try:
+            user = str(uuid.UUID(i)) if isinstance(i, str) and len(i) == 36 else None
+        except ValueError:
+            user = None
+        if user and user not in users:
+            users.append(user)
+    return users
+
+
+def revenuecat_customer(user_id: str) -> dict:
+    """The customer as RevenueCat sees them now. 503 on any failure: RevenueCat then sends the event again."""
+    try:
+        r = requests.get(f"https://api.revenuecat.com/v1/subscribers/{quote(user_id, safe='')}",
+                         headers={"Authorization": f"Bearer {REVENUECAT_SECRET_KEY}"}, timeout=10)
+    except requests.RequestException as err:
+        log.warning("RevenueCat unreachable: %s", err)
+        raise HTTPException(503, "RevenueCat unavailable")
+    if r.status_code not in (200, 201):  # 201: it created the customer, who then has nothing
+        log.error("RevenueCat answered %s for a customer: %s", r.status_code, r.text[:200])
+        raise HTTPException(503, "RevenueCat unavailable")
+    return r.json().get("subscriber") or {}
+
+
+def rc_time(raw: str | None) -> datetime | None:
+    return datetime.fromisoformat(raw.replace("Z", "+00:00")) if raw else None
+
+
+def paid_bots(subscriber: dict, *, allow_sandbox: bool, now: datetime) -> dict[str, datetime | None]:
+    """Bot slug -> end of access (None: no end) for the subscriptions that are active right now. A billing grace
+    period counts; a refunded one doesn't, and a test purchase only with `allow_sandbox`."""
+    subscriptions = subscriber.get("subscriptions") or {}
+    bots: dict[str, datetime | None] = {}
+    for name, ent in (subscriber.get("entitlements") or {}).items():
+        slug = name.removeprefix(RC_ENTITLEMENT)
+        if slug == name or not slug:
+            continue
+        product = ent.get("product_identifier") or ""
+        sub = subscriptions.get(product)
+        if sub is None:  # Google Play products may be listed as `product:base-plan`
+            sub = next((s for p, s in subscriptions.items() if p.split(":")[0] == product.split(":")[0]), None)
+        if sub is None:
+            log.error("RevenueCat entitlement %s has no matching subscription (%s): not granted", name, product)
+            continue
+        if sub.get("refunded_at") or (sub.get("is_sandbox") and not allow_sandbox):
+            continue
+        ends = rc_time(ent.get("expires_date"))
+        if ends is not None:
+            ends = max(ends, rc_time(ent.get("grace_period_expires_date")) or ends)
+            if ends <= now:
+                continue
+            ends += RENEWAL_LEEWAY
+        bots[slug] = ends
+    return bots
+
+
+def save_paid_bots(user_id: str, bots: dict[str, datetime | None]) -> None:
+    """Makes the user's `revenuecat` rows match `bots`. Access given by hand is only replaced by a purchase that
+    lasts longer, and never ended here."""
+    assert billing_pool is not None
+    with billing_pool.connection() as conn:  # one transaction
+        for slug, ends in bots.items():
+            known = conn.execute("select 1 from control.bots where slug = %s", [slug]).fetchone()
+            if known is None:
+                log.error("RevenueCat entitlement %s%s matches no bot in control.bots", RC_ENTITLEMENT, slug)
+                continue
+            conn.execute(
+                "insert into control.entitlements as e (user_id, bot_slug, expires_at, source) "
+                "values (%s, %s, %s, 'revenuecat') "
+                "on conflict (user_id, bot_slug) do update set expires_at = excluded.expires_at, source = 'revenuecat' "
+                "where e.source = 'revenuecat' or (e.expires_at is not null "
+                "and (excluded.expires_at is null or excluded.expires_at > e.expires_at))",
+                [user_id, slug, ends],
+            )
+        conn.execute(
+            "update control.entitlements set expires_at = now() where user_id = %s and source = 'revenuecat' "
+            "and (expires_at is null or expires_at > now()) and not (bot_slug = any(%s::text[]))",
+            [user_id, list(bots)],
+        )
+
+
+def sync_subscriptions(user_id: str) -> None:
+    subscriber = revenuecat_customer(user_id)
+    bots = paid_bots(subscriber, allow_sandbox=user_id in REVENUECAT_SANDBOX_USERS, now=datetime.now(timezone.utc))
+    save_paid_bots(user_id, bots)
+    with _entitlements_lock:  # the app polls /v1/me right after a purchase: don't answer from the cache
+        _entitlements.pop(user_id, None)
+    log.info("subscriptions of %s: %s", user_id, ", ".join(sorted(bots)) or "none")
+
+
+@app.post("/v1/webhooks/revenuecat", include_in_schema=False)
+def revenuecat_webhook(body: dict[str, Any], request: Request) -> dict:
+    """Called by RevenueCat, never by the app. Anything but 200 makes RevenueCat send the event again (5 times over
+    about 80 minutes)."""
+    if not BILLING_ENABLED:
+        raise HTTPException(503, "subscriptions are not configured on this server")
+    sent = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+    if not secrets.compare_digest(sent.encode(), REVENUECAT_WEBHOOK_TOKEN.encode()):
+        raise HTTPException(401, "wrong webhook secret")
+    event = body.get("event")
+    if not isinstance(event, dict):
+        raise HTTPException(422, "no event")
+    log.info("RevenueCat event %s %s", event.get("type"), event.get("id"))
+    if event.get("type") == "TEST":  # the dashboard's "send test event"
+        return {"status": "ok"}
+    # Bounded wait: a slow RevenueCat must not tie up every worker thread the app's own requests need.
+    if not _billing_lock.acquire(timeout=5):
+        raise HTTPException(503, "busy")
+    try:
+        for user_id in event_users(event):
+            sync_subscriptions(user_id)
+    finally:
+        _billing_lock.release()
+    return {"status": "ok"}
 
 
 # Helpers that answer for one bot's database. The routes at the end of this section call them for the

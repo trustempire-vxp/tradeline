@@ -187,6 +187,12 @@ services:
       SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
       SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}   # only for a project still on the legacy HS256 secret
       AUTH_COOKIE_SAMESITE: ${AUTH_COOKIE_SAMESITE:-lax}
+      # Subscriptions (RevenueCat webhook). Without the secret key the webhook answers 503 and nothing else changes.
+      # The billing role can write control.entitlements and nothing else.
+      BILLING_DSN: postgresql://billing:${PG_BILLING_PASSWORD:-}@postgres:5432/trading
+      REVENUECAT_WEBHOOK_TOKEN: ${REVENUECAT_WEBHOOK_TOKEN:-}
+      REVENUECAT_SECRET_KEY: ${REVENUECAT_SECRET_KEY:-}
+      REVENUECAT_SANDBOX_USERS: ${REVENUECAT_SANDBOX_USERS:-}   # user ids whose test purchases count
     volumes:
       - ./guides:/app/guides:ro   # Markdown guides; edits are live without a rebuild
     ports:

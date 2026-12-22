@@ -2,7 +2,8 @@
 # Applies the schema changes in db/init/migrations/ that this server's database doesn't have yet, in file
 # order, each in one transaction. Applied versions are recorded in control.schema_migrations, so running it
 # again does nothing. Then it sets up any bot in control.bots that is new (db/init/02-bots.sh: its Freqtrade
-# database and kill-switch row). A fresh install gets both from db/init; run this after a git pull.
+# database and kill-switch row) and the billing role (db/init/03-billing.sh). Run this after a git pull. A fresh
+# install gets the first two from db/init; run it once there too if you use subscriptions.
 #   bin/migrate            apply what is pending
 #   bin/migrate --status   list applied and pending migrations
 source "$(dirname "$0")/_lib.sh"
@@ -10,7 +11,7 @@ status=false
 case "${1:-}" in
   "") ;;
   --status) status=true ;;
-  *) sed -n '2,6p' "$0"; exit 1 ;;
+  *) sed -n '2,8p' "$0"; exit 1 ;;
 esac
 
 psql_trading -q -c "create table if not exists control.schema_migrations (
@@ -36,6 +37,7 @@ done
 if ! $status; then
   # Not a transaction: CREATE DATABASE can't run in one. The script only adds what is missing.
   docker compose exec -T postgres sh /docker-entrypoint-initdb.d/02-bots.sh
+  docker compose exec -T -e PG_BILLING_PASSWORD="${PG_BILLING_PASSWORD:-}" postgres sh /docker-entrypoint-initdb.d/03-billing.sh
 fi
 
 if $status; then

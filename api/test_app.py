@@ -1,5 +1,5 @@
 """
-Tests for sign-in, access and the free tier, without a database or Supabase: the DB helpers, Supabase's public
+Tests for sign-in, access, the free tier and the webhook, without a database, Supabase or RevenueCat: the DB helpers, Supabase's public
 keys and Supabase Auth are replaced by fakes. Run from the repo root:
 
     python3 -m venv /tmp/apivenv && /tmp/apivenv/bin/pip install -r api/requirements.txt httpx pytest
@@ -8,6 +8,7 @@ keys and Supabase Auth are replaced by fakes. Run from the repo root:
 import os
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +24,9 @@ os.environ.update({
     "SUPABASE_URL": SUPABASE,
     "SUPABASE_ANON_KEY": "anon-key",
     "CORS_ORIGINS": "https://tradecentar.com,http://localhost:8080",
+    "BILLING_DSN": "postgresql://billing:x@localhost:5432/trading",
+    "REVENUECAT_WEBHOOK_TOKEN": "w" * 40,
+    "REVENUECAT_SECRET_KEY": "sk_test",
 })
 sys.path.insert(0, str(Path(__file__).parent))
 import app as api  # noqa: E402
@@ -314,3 +318,112 @@ def test_cors_allows_credentials_for_listed_origins(client):
     r = client.options("/v1/auth/refresh", headers={
         "Origin": "https://evil.example", "Access-Control-Request-Method": "POST"})
     assert "access-control-allow-origin" not in r.headers
+
+
+# ---------- subscriptions (RevenueCat webhook) ----------
+
+OTHER = "22222222-2222-2222-2222-222222222222"
+HOOK = "/v1/webhooks/revenuecat"
+HOOK_TOKEN = "w" * 40
+NOW = datetime(2026, 12, 22, 12, tzinfo=timezone.utc)
+FAR = "2999-01-01T00:00:00Z"
+
+
+def rc(expires: str | None = "2027-01-22T12:00:00Z", grace: str | None = None, name: str = "bot_nnfx", **sub) -> dict:
+    """A RevenueCat customer with one entitlement."""
+    return {
+        "entitlements": {name: {"expires_date": expires, "grace_period_expires_date": grace,
+                                "product_identifier": "tc_nnfx_monthly"}},
+        "subscriptions": {"tc_nnfx_monthly": {"is_sandbox": False, "refunded_at": None, **sub}},
+    }
+
+
+def paid(subscriber: dict) -> dict:
+    return api.paid_bots(subscriber, allow_sandbox=False, now=NOW)
+
+
+@pytest.fixture
+def hook(client, monkeypatch):
+    customers: dict[str, FakeResponse] = {}
+    saved: dict[str, set] = {}
+
+    def fake_get(url, headers=None, timeout=None):
+        assert headers == {"Authorization": "Bearer sk_test"}
+        user = url.removeprefix("https://api.revenuecat.com/v1/subscribers/")
+        return customers.get(user) or FakeResponse(201, {"subscriber": {}})
+
+    monkeypatch.setattr(api.requests, "get", fake_get)
+    monkeypatch.setattr(api, "save_paid_bots", lambda user, bots: saved.__setitem__(user, set(bots)))
+    client.customers, client.saved = customers, saved
+    client.notify = lambda event, token=HOOK_TOKEN: client.post(HOOK, json={"event": event}, headers=auth(token))
+    return client
+
+
+def test_webhook_needs_its_own_secret(hook):
+    event = {"type": "RENEWAL", "app_user_id": USER}
+    assert hook.post(HOOK, json={"event": event}).status_code == 401
+    assert hook.notify(event, token=SERVICE_TOKEN).status_code == 401
+    assert hook.notify(event, token=user_token()).status_code == 401
+    assert hook.saved == {}
+    # RevenueCat sends the header as typed in its dashboard, with or without "Bearer".
+    assert hook.post(HOOK, json={"event": event}, headers={"Authorization": HOOK_TOKEN}).status_code == 200
+
+
+def test_webhook_is_off_without_keys(hook, monkeypatch):
+    monkeypatch.setattr(api, "BILLING_ENABLED", False)
+    assert hook.notify({"type": "RENEWAL", "app_user_id": USER}).status_code == 503
+
+
+def test_purchase_saves_what_revenuecat_says_and_drops_the_cache(hook):
+    hook.customers[USER] = FakeResponse(200, {"subscriber": rc(FAR)})
+    api._entitlements[USER] = (time.monotonic(), frozenset())
+    assert hook.notify({"type": "INITIAL_PURCHASE", "app_user_id": USER}).status_code == 200
+    assert hook.saved == {USER: {"nnfx"}}
+    assert USER not in api._entitlements
+
+
+def test_transfer_updates_both_users(hook):
+    hook.customers[OTHER] = FakeResponse(200, {"subscriber": rc(FAR)})
+    event = {"type": "TRANSFER", "transferred_from": [USER, "$RCAnonymousID:abc"], "transferred_to": [OTHER]}
+    assert hook.notify(event).status_code == 200
+    assert hook.saved == {USER: set(), OTHER: {"nnfx"}}
+
+
+def test_events_without_an_app_user_change_nothing(hook):
+    assert hook.notify({"type": "TEST", "app_user_id": USER}).status_code == 200
+    assert hook.notify({"type": "RENEWAL", "app_user_id": "$RCAnonymousID:abc", "aliases": None}).status_code == 200
+    assert hook.saved == {}
+
+
+def test_revenuecat_failure_asks_for_a_retry_and_changes_nothing(hook):
+    hook.customers[USER] = FakeResponse(500)
+    assert hook.notify({"type": "EXPIRATION", "app_user_id": USER}).status_code == 503
+    assert hook.saved == {}
+    assert not api._billing_lock.locked()
+
+
+def test_test_purchases_count_only_for_listed_users(hook, monkeypatch):
+    hook.customers[USER] = FakeResponse(200, {"subscriber": rc(FAR, is_sandbox=True)})
+    event = {"type": "INITIAL_PURCHASE", "app_user_id": USER, "environment": "SANDBOX"}
+    hook.notify(event)
+    assert hook.saved == {USER: set()}
+    monkeypatch.setattr(api, "REVENUECAT_SANDBOX_USERS", frozenset({USER}))
+    hook.notify(event)
+    assert hook.saved == {USER: {"nnfx"}}
+
+
+def test_paid_bots_periods():
+    assert paid(rc()) == {"nnfx": datetime(2027, 1, 22, 12, tzinfo=timezone.utc) + api.RENEWAL_LEEWAY}
+    assert paid(rc(None)) == {"nnfx": None}
+    assert paid(rc("2026-12-22T11:59:59Z")) == {}  # ended: no leeway
+    in_grace = rc("2026-12-21T12:00:00Z", "2026-12-30T12:00:00Z")
+    assert paid(in_grace) == {"nnfx": NOW + timedelta(days=8) + api.RENEWAL_LEEWAY}
+
+
+def test_paid_bots_leaves_out_refunds_other_entitlements_and_unknown_products():
+    assert paid(rc(refunded_at="2026-12-22T10:00:00Z")) == {}
+    assert paid(rc(name="premium")) == {}
+    assert paid({**rc(), "subscriptions": {}}) == {}
+    play = rc()
+    play["subscriptions"] = {"tc_nnfx_monthly:monthly": {"is_sandbox": False}}
+    assert list(paid(play)) == ["nnfx"]
