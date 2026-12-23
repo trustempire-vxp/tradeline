@@ -83,6 +83,11 @@ Supabase for the app, so the Supabase keys stay on the server. Set up once:
    If the project still signs tokens with the legacy JWT secret (Settings -> JWT Keys shows no signing keys),
    also add `SUPABASE_JWT_SECRET=<that secret>`. Without `SUPABASE_URL`/`SUPABASE_ANON_KEY` sign-in answers 503
    and everything else keeps working.
+5. So users can delete their account (Apple and Google require it): in Supabase, Settings -> API Keys, create a
+   **secret** key and add it to `.env` as `SUPABASE_SECRET_KEY=sb_secret_...`. It can read and change every user, so it
+   must never go into an app. Then `bin/migrate && docker compose up -d --build api` (`bin/migrate` lets the `billing`
+   role delete rows). The route also needs the subscription settings (see "Subscriptions"); until all are there it
+   answers 503 and deletes nothing.
 
 | Route | Does |
 |---|---|
@@ -90,6 +95,7 @@ Supabase for the app, so the Supabase keys stay on the server. Set up once:
 | `POST /v1/auth/email/verify` `{"email", "code", "refresh": "body"\|"cookie"}` | `{"data": {"access_token", "expires_at", "user", "refresh_token"?}}`; wrong or expired code: 401 `invalid_code`; after 5 wrong codes for an email in 10 minutes, or 30 tries from one address: 429 |
 | `POST /v1/auth/refresh` `{"refresh_token"?}` | a new access token from the refresh token, or from the cookie when none is sent; 401 `no_session` / `session_expired`; 60 per address per 10 minutes |
 | `POST /v1/auth/logout` | ends the session (send the access token as Bearer) and clears the cookie (204) |
+| `POST /v1/auth/account/delete` | deletes the signed-in user (send the access token as Bearer): the RevenueCat customer, their `control.entitlements` rows, then the Supabase user; clears the cookie (204). 503: nothing or only a part was deleted and the account still exists, so call it again. App Store and Google Play subscriptions go on until the user cancels them |
 | `GET /v1/me` | `{"data": {"id", "email", "name", "entitled_bots": [slug], "subscriptions": [{"slug", "name", "live"}]}}`; `subscriptions` is null while the bot registry is unavailable |
 
 The phone apps keep the refresh token in the device's secure store (`"refresh": "body"`). The web app asks for
