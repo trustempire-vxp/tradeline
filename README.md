@@ -14,7 +14,7 @@ n8n for reports.
 > (2.5x daily ATR, trailing after 3 ATR profit). Each trade risks ~1% of the account. 4h candles, 1x leverage.
 > Backtest it (below) and keep it on demo before real money. It is bot `momentum`.
 > Bot `nnfx` runs `TradelineNNFX.py` (No Nonsense Forex style: Kijun baseline, Aroon, DI, ADX, exit; daily
-> candles; half off at +1 ATR). It inherits all safety checks; backtest it with
+> candles; half off at +1 ATR, the rest at +2 ATR). It inherits all safety checks; backtest it with
 > `STRATEGY=TradelineNNFX bin/backtest`.
 > Keep `confirm_trade_entry`, `bot_loop_start` and `custom_exit`'s event exit: they are the safety checks.
 
