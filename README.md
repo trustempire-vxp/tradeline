@@ -38,6 +38,10 @@ tunnel's public hostnames `tradecentar.com` and `www.tradecentar.com` at `http:/
 bare domain has honest content instead of only login screens, which Google Safe Browsing tends to flag as
 phishing. `trade.` and `n8n.` stay behind Cloudflare Access.
 
+It also serves `/terms` and `/privacy`, which the apps' Terms and Privacy links open. They are drafts while
+`grep "<mark" site/*.html` finds anything. After changing a file in `site/`, run
+`docker compose up -d --force-recreate landing`: each file is mounted on its own, so a `git pull` alone keeps the old one.
+
 ## Trades API (for the app)
 
 `api` serves Freqtrade's trades and the collected market news as JSON. It reads the `freqtrade` and

@@ -212,6 +212,9 @@ services:
     volumes:
       - ./site/index.html:/usr/share/nginx/html/index.html:ro
       - ./site/robots.txt:/usr/share/nginx/html/robots.txt:ro
+      - ./site/terms.html:/usr/share/nginx/html/terms.html:ro
+      - ./site/privacy.html:/usr/share/nginx/html/privacy.html:ro
+      - ./site/legal.css:/usr/share/nginx/html/legal.css:ro
       - ./site/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     ports:
       - "127.0.0.1:8081:80"   # plain public page for tradecentar.com, reached only through the tunnel
