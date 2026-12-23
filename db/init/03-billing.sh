@@ -1,5 +1,5 @@
 #!/bin/sh
-# The `billing` role: the API's RevenueCat webhook writes control.entitlements with it, and it can do nothing else
+# The `billing` role: the API's RevenueCat webhook and account deletion write control.entitlements with it, and it can do nothing else
 # (the API's other queries keep the read-only `reporter` role). Safe to run again; also sets a changed password.
 # bin/migrate runs it with PG_BILLING_PASSWORD from .env. The postgres service doesn't get that variable, so adding
 # it never restarts the database the bots trade on: a fresh volume skips this until bin/migrate runs.
@@ -14,5 +14,5 @@ ALTER ROLE billing PASSWORD :'pw';
 GRANT CONNECT ON DATABASE trading TO billing;
 GRANT USAGE ON SCHEMA control TO billing;
 GRANT SELECT (slug) ON control.bots TO billing;
-GRANT SELECT, INSERT, UPDATE ON control.entitlements TO billing;
+GRANT SELECT, INSERT, UPDATE, DELETE ON control.entitlements TO billing;
 SQL

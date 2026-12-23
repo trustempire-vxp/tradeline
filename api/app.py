@@ -91,6 +91,9 @@ SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "").strip()  # anon or p
 # asymmetric signing keys are verified with the public keys from Supabase (JWKS) and leave this empty.
 SUPABASE_JWT_SECRET = os.environ.get("SUPABASE_JWT_SECRET", "").strip()
 AUTH_ENABLED = bool(SUPABASE_URL and SUPABASE_ANON_KEY)
+# Secret key (`sb_secret_...`, or the legacy service_role key): used only to look up and delete an account. It can read
+# and change every user, so it never leaves this server.
+SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY", "").strip()
 # The web app's refresh-token cookie. Lax works when the web app is on the API's site (tradecentar.com and
 # api.tradecentar.com); a dev server reached from http://localhost needs `none` (Chrome only, Safari drops it).
 AUTH_COOKIE_SAMESITE = os.environ.get("AUTH_COOKIE_SAMESITE", "lax").strip().lower()
@@ -104,6 +107,7 @@ CODE_PER_IP = (10, 3600)
 VERIFY_FAILS_PER_EMAIL = (5, 600)  # wrong codes for one email before it has to wait
 VERIFY_PER_IP = (30, 600)
 REFRESH_PER_IP = (60, 600)
+DELETE_PER_USER = (5, 600)
 ENTITLEMENTS_TTL = 30  # seconds a user's entitlements are reused
 # Subscriptions: RevenueCat calls /v1/webhooks/revenuecat, which re-reads the customer from RevenueCat and updates
 # control.entitlements. Off (503) until all three are set.
@@ -111,6 +115,8 @@ BILLING_DSN = os.environ.get("BILLING_DSN", "").strip()  # role `billing`: may w
 REVENUECAT_WEBHOOK_TOKEN = os.environ.get("REVENUECAT_WEBHOOK_TOKEN", "").strip()
 REVENUECAT_SECRET_KEY = os.environ.get("REVENUECAT_SECRET_KEY", "").strip()  # REST API v1 secret key
 BILLING_ENABLED = bool(BILLING_DSN and REVENUECAT_WEBHOOK_TOKEN and REVENUECAT_SECRET_KEY)
+# Deleting an account touches Supabase, RevenueCat and control.entitlements, so it is off (503) until all are set up.
+ACCOUNT_DELETION_ENABLED = bool(AUTH_ENABLED and SUPABASE_SECRET_KEY and BILLING_ENABLED)
 # Test purchases (Stripe test cards, store sandboxes) cost nothing, so they unlock bots only for these user ids.
 REVENUECAT_SANDBOX_USERS = frozenset(
     u.strip().lower() for u in os.environ.get("REVENUECAT_SANDBOX_USERS", "").split(",") if u.strip())
@@ -845,6 +851,10 @@ def save_paid_bots(user_id: str, bots: dict[str, datetime | None]) -> None:
 
 
 def sync_subscriptions(user_id: str) -> None:
+    # Asking RevenueCat creates a customer it doesn't have, so a late event would bring a deleted user back.
+    if SUPABASE_SECRET_KEY and account_status(user_id) == "missing":
+        log.info("RevenueCat event for a deleted account: skipped")
+        return
     subscriber = revenuecat_customer(user_id)
     bots = paid_bots(subscriber, allow_sandbox=user_id in REVENUECAT_SANDBOX_USERS, now=datetime.now(timezone.utc))
     save_paid_bots(user_id, bots)
@@ -877,6 +887,112 @@ def revenuecat_webhook(body: dict[str, Any], request: Request) -> dict:
     finally:
         _billing_lock.release()
     return {"status": "ok"}
+
+
+# ---------- account deletion ----------
+
+def supabase_admin(method: Literal["GET", "DELETE"], user_id: str) -> requests.Response:
+    """One user in Supabase Auth, with the secret key. Outages and its rate limit become 503."""
+    headers = {"apikey": SUPABASE_SECRET_KEY}
+    if SUPABASE_SECRET_KEY.startswith("eyJ"):  # legacy service_role key (a JWT); a new secret key is refused here
+        headers["Authorization"] = f"Bearer {SUPABASE_SECRET_KEY}"
+    try:
+        r = requests.request(method, f"{SUPABASE_URL}/auth/v1/admin/users/{quote(user_id, safe='')}",
+                             headers=headers, timeout=10)
+    except requests.RequestException as err:
+        log.warning("Supabase admin unreachable: %s", err)
+        raise HTTPException(503, "sign-in service unavailable")
+    if r.status_code == 429 or r.status_code >= 500:
+        log.warning("Supabase admin answered %s: %s", r.status_code, r.text[:200])
+        raise HTTPException(503, "sign-in service unavailable")
+    return r
+
+
+def user_not_found(r: requests.Response) -> bool:
+    """Supabase says this user doesn't exist. Any other 404 (a wrong SUPABASE_URL) must not count as deleted."""
+    if r.status_code != 404:
+        return False
+    try:
+        body = r.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and "user_not_found" in (body.get("error_code"), body.get("code"))
+
+
+def account_status(user_id: str) -> Literal["exists", "missing", "unknown"]:
+    """`unknown`: Supabase refused the question (a wrong key). The webhook then carries on, so a configuration
+    mistake never keeps a paying user locked out."""
+    r = supabase_admin("GET", user_id)
+    if r.status_code == 200:
+        return "exists"
+    if user_not_found(r):
+        return "missing"
+    log.error("Supabase admin refused the user lookup (%s): check SUPABASE_SECRET_KEY", r.status_code)
+    return "unknown"
+
+
+def delete_revenuecat_customer(user_id: str) -> None:
+    """Removes the customer and their purchase history. Their App Store / Google Play subscription goes on: only the
+    user can cancel it."""
+    try:
+        r = requests.delete(f"https://api.revenuecat.com/v1/subscribers/{quote(user_id, safe='')}",
+                            headers={"Authorization": f"Bearer {REVENUECAT_SECRET_KEY}"}, timeout=10)
+    except requests.RequestException as err:
+        log.warning("RevenueCat unreachable: %s", err)
+        raise HTTPException(503, "RevenueCat unavailable")
+    if r.status_code not in (200, 204, 404):  # 404: never a customer, or deleted by an earlier try
+        log.error("RevenueCat answered %s when deleting a customer: %s", r.status_code, r.text[:200])
+        raise HTTPException(503, "RevenueCat unavailable")
+
+
+def delete_subscriptions(user_id: str) -> None:
+    """The user's rows here (also access given by hand) and the RevenueCat customer. One transaction: when RevenueCat
+    fails the rows stay, and when the database refuses, RevenueCat isn't touched."""
+    assert billing_pool is not None
+    try:
+        with billing_pool.connection() as conn:
+            conn.execute("delete from control.entitlements where user_id = %s", [user_id])
+            delete_revenuecat_customer(user_id)
+    except psycopg.errors.InsufficientPrivilege:
+        log.error("the billing role may not delete from control.entitlements: run bin/migrate")
+        raise HTTPException(503, "account deletion is not configured on this server")
+
+
+def delete_supabase_user(user_id: str) -> None:
+    """Removes the account; Supabase ends all its sessions with it."""
+    r = supabase_admin("DELETE", user_id)
+    if r.status_code not in (200, 204) and not user_not_found(r):
+        log.error("Supabase admin answered %s when deleting a user: %s", r.status_code, r.text[:200])
+        raise HTTPException(503, "sign-in service unavailable")
+
+
+@app.post("/v1/auth/account/delete", tags=["auth"], status_code=204, response_class=Response)
+def delete_account(p: Caller) -> Response:
+    """Deletes the signed-in user's account for good: the RevenueCat customer, the subscriptions stored here and the
+    Supabase user, in that order. The account goes last, so after a 503 the user is still signed in and can try again;
+    what is already gone counts as done. Also clears the web cookie. Store subscriptions are not cancelled. An access
+    token issued before stays valid until it expires (free tier only)."""
+    if p.kind != "user" or p.user_id is None:
+        raise HTTPException(403, "the service token has no user")
+    if not ACCOUNT_DELETION_ENABLED:
+        raise HTTPException(503, "account deletion is not configured on this server")
+    check_limit("delete-user", p.user_id, DELETE_PER_USER)
+    # The webhook's lock: an event handled in between would write the rows again.
+    if not _billing_lock.acquire(timeout=5):
+        raise HTTPException(503, "busy")
+    try:
+        if account_status(p.user_id) == "unknown":  # the last step would fail: stop before deleting anything
+            raise HTTPException(503, "sign-in service unavailable")
+        delete_subscriptions(p.user_id)
+        delete_supabase_user(p.user_id)
+    finally:
+        _billing_lock.release()
+        with _entitlements_lock:
+            _entitlements.pop(p.user_id, None)
+    log.info("an account was deleted")
+    resp = Response(status_code=204, headers=NO_STORE)
+    clear_refresh_cookie(resp)
+    return resp
 
 
 # Helpers that answer for one bot's database. The routes at the end of this section call them for the

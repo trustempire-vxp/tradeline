@@ -8,6 +8,7 @@ keys and Supabase Auth are replaced by fakes. Run from the repo root:
 import os
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -427,3 +428,160 @@ def test_paid_bots_leaves_out_refunds_other_entitlements_and_unknown_products():
     play = rc()
     play["subscriptions"] = {"tc_nnfx_monthly:monthly": {"is_sandbox": False}}
     assert list(paid(play)) == ["nnfx"]
+
+
+def test_events_of_a_deleted_account_are_skipped(hook, monkeypatch):
+    monkeypatch.setattr(api, "SUPABASE_SECRET_KEY", "sb_secret_x")
+    hook.customers[USER] = FakeResponse(200, {"subscriber": rc(FAR)})
+    event = {"type": "RENEWAL", "app_user_id": USER}
+    lookup = {"reply": NOT_FOUND}
+    monkeypatch.setattr(api.requests, "request", lambda *_a, **_k: lookup["reply"])
+    asked = []
+    get = api.requests.get
+    monkeypatch.setattr(api.requests, "get", lambda url, **k: asked.append(url) or get(url, **k))
+    assert hook.notify(event).status_code == 200
+    assert (hook.saved, asked) == ({}, [])  # asking RevenueCat would create the customer again
+    lookup["reply"] = FakeResponse(503)
+    assert hook.notify(event).status_code == 503  # can't tell: RevenueCat sends it again
+    assert hook.saved == {}
+    for reply in (FakeResponse(401), FakeResponse(404, {"msg": "no route"}), FakeResponse(200, {"id": USER})):
+        hook.saved.clear()
+        lookup["reply"] = reply  # a wrong key or URL never keeps a paying user locked out
+        assert hook.notify(event).status_code == 200
+        assert hook.saved == {USER: {"nnfx"}}
+
+
+# ---------- account deletion ----------
+
+DELETE = "/v1/auth/account/delete"
+NOT_FOUND = FakeResponse(404, {"code": 404, "error_code": "user_not_found", "msg": "User not found"})
+
+
+class FakePool:
+    """Records the delete once its transaction commits, like the database would."""
+    def __init__(self, steps: list[str], error: Exception | None = None):
+        self.steps, self.error = steps, error
+
+    @contextmanager
+    def connection(self):
+        pending = []
+
+        def execute(sql, params):
+            if self.error:
+                raise self.error
+            assert sql == "delete from control.entitlements where user_id = %s"
+            pending.append(f"entitlements {params[0]}")
+
+        yield SimpleNamespace(execute=execute)
+        self.steps += pending
+
+
+@pytest.fixture
+def deletion(client, monkeypatch):
+    """`steps` records what was deleted, in order; `answers` scripts each service."""
+    steps: list[str] = []
+    answers = {"lookup": FakeResponse(200, {"id": USER}), "supabase": FakeResponse(200), "revenuecat": FakeResponse(200)}
+
+    def supabase(method, url, headers=None, timeout=None):
+        assert url == f"{SUPABASE}/auth/v1/admin/users/{USER}"
+        assert headers == {"apikey": "sb_secret_x"}  # a secret key in Authorization is refused by Supabase
+        if method == "GET":
+            return answers["lookup"]
+        steps.append("supabase")
+        return answers["supabase"]
+
+    def revenuecat(url, headers=None, timeout=None):
+        assert url == f"https://api.revenuecat.com/v1/subscribers/{USER}"
+        assert headers == {"Authorization": "Bearer sk_test"}
+        steps.append("revenuecat")
+        return answers["revenuecat"]
+
+    monkeypatch.setattr(api, "SUPABASE_SECRET_KEY", "sb_secret_x")
+    monkeypatch.setattr(api, "ACCOUNT_DELETION_ENABLED", True)
+    monkeypatch.setattr(api.requests, "request", supabase)
+    monkeypatch.setattr(api.requests, "delete", revenuecat)
+    monkeypatch.setattr(api, "billing_pool", FakePool(steps))
+    client.steps, client.answers = steps, answers
+    client.delete_account = lambda token=None: client.post(DELETE, headers=auth(token or user_token()))
+    return client
+
+
+ALL_STEPS = ["revenuecat", f"entitlements {USER}", "supabase"]
+
+
+def test_delete_removes_everything_the_account_last_and_clears_the_cookie(deletion):
+    api._entitlements[USER] = (time.monotonic(), frozenset({"nnfx"}))
+    r = deletion.delete_account()
+    assert r.status_code == 204
+    assert deletion.steps == ALL_STEPS
+    assert "tc_refresh" in r.headers["set-cookie"] and "Max-Age=0" in r.headers["set-cookie"]
+    assert USER not in api._entitlements
+    assert not api._billing_lock.locked()
+
+
+def test_delete_needs_a_signed_in_user(deletion):
+    assert deletion.post(DELETE).status_code == 401
+    assert deletion.delete_account(user_token(exp=int(time.time()) - 5)).status_code == 401
+    assert deletion.delete_account(SERVICE_TOKEN).status_code == 403
+    assert deletion.get(DELETE).status_code == 405
+    assert deletion.steps == []
+
+
+def test_delete_is_off_without_keys(deletion, monkeypatch):
+    monkeypatch.setattr(api, "ACCOUNT_DELETION_ENABLED", False)
+    assert deletion.delete_account().status_code == 503
+    assert deletion.steps == []
+
+
+def test_a_wrong_supabase_key_deletes_nothing(deletion):
+    for reply in (FakeResponse(401), FakeResponse(403), FakeResponse(404, {"msg": "no route"}), FakeResponse(500)):
+        deletion.answers["lookup"] = reply
+        api._hits.clear()
+        assert deletion.delete_account().status_code == 503
+    assert deletion.steps == []
+    assert not api._billing_lock.locked()
+
+
+def test_a_failed_step_keeps_the_account_and_can_be_repeated(deletion):
+    deletion.answers["revenuecat"] = FakeResponse(500)
+    r = deletion.delete_account()
+    assert r.status_code == 503 and "set-cookie" not in r.headers
+    assert deletion.steps == ["revenuecat"]
+    # The first try got as far as Supabase; the second finds RevenueCat already empty.
+    deletion.steps.clear()
+    deletion.answers.update(revenuecat=FakeResponse(200), supabase=FakeResponse(503))
+    assert deletion.delete_account().status_code == 503
+    deletion.steps.clear()
+    deletion.answers.update(revenuecat=FakeResponse(404), supabase=FakeResponse(200))
+    assert deletion.delete_account().status_code == 204
+    assert deletion.steps == ALL_STEPS
+
+
+def test_delete_without_the_database_permission_touches_nothing(deletion, monkeypatch):
+    monkeypatch.setattr(api, "billing_pool", FakePool(deletion.steps, api.psycopg.errors.InsufficientPrivilege("no")))
+    assert deletion.delete_account().status_code == 503
+    assert deletion.steps == []
+
+
+def test_delete_again_after_a_lost_answer_is_fine(deletion):
+    deletion.answers.update(lookup=NOT_FOUND, supabase=NOT_FOUND, revenuecat=FakeResponse(404))
+    assert deletion.delete_account().status_code == 204
+
+
+def test_delete_waits_for_a_webhook_in_progress(deletion, monkeypatch):
+    monkeypatch.setattr(api, "_billing_lock", SimpleNamespace(acquire=lambda timeout: False))
+    assert deletion.delete_account().status_code == 503
+    assert deletion.steps == []
+
+
+def test_delete_is_limited_per_user(deletion):
+    codes = [deletion.delete_account().status_code for _ in range(6)]
+    assert codes == [204] * 5 + [429]
+
+
+def test_legacy_service_role_key_goes_in_both_headers(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(api, "SUPABASE_SECRET_KEY", "eyJlegacy")
+    monkeypatch.setattr(api.requests, "request", lambda *_a, headers, **_k: seen.update(headers) or FakeResponse(200))
+    assert api.account_status(USER) == "exists"
+    assert seen == {"apikey": "eyJlegacy", "Authorization": "Bearer eyJlegacy"}
