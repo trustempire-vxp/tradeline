@@ -51,9 +51,10 @@ services:
     mem_limit: 640m
 
   # One Freqtrade per bot in control.bots (db/init/migrations). Each has its own database, config overlay,
-  # secrets (its own Bybit sub-account and Telegram bot), log file and FreqUI port, and obeys its own kill
-  # switch (TRADELINE_BOT = its slug). 700 MB each (FT_MEM_LIMIT in .env).
-  # Bot nnfx: the original service (database `freqtrade`, the main secrets.json, FreqUI on 8080).
+  # secrets (its own Telegram bot), log file and FreqUI port, and obeys its own kill switch (TRADELINE_BOT = its
+  # slug). 700 MB each (FT_MEM_LIMIT in .env). All are simulations (dry run) on Bybit's public prices, without a key.
+  # Bot nnfx: the original service (database `freqtrade`, the main secrets.json, FreqUI on 8080). Its
+  # bots/nnfx/config.json must come after secrets.json: it switches off the Bybit demo trading that is on there.
   freqtrade:
     <<: *freqtrade
     environment:
@@ -63,6 +64,7 @@ services:
       trade
       --config user_data/config.json
       --config user_data/secrets.json
+      --config user_data/bots/nnfx/config.json
       --strategy TradelineNNFX
       --logfile user_data/logs/freqtrade-nnfx.log
       --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade
@@ -75,7 +77,7 @@ services:
     environment:
       PG_GUARD_DSN: postgresql://guard:${PG_GUARD_PASSWORD}@postgres:5432/trading
       TRADELINE_BOT: nnfx-quick
-    # Not the main secrets.json: that one holds nnfx's Bybit key and Telegram token.
+    # Not the main secrets.json: that one holds nnfx's Telegram token.
     command: >
       trade
       --config user_data/config.json

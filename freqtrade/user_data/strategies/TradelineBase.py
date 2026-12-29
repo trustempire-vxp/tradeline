@@ -9,7 +9,8 @@ Safety, before every entry and on every loop:
   - protections: CooldownPeriod, StoplossGuard, MaxDrawdown
   - leverage(): fixed low leverage
   - custom_exit(): closes trades before big events, if EXIT_BEFORE_EVENTS is on
-  - stop-loss held on Bybit (config: order_types.stoploss_on_exchange = true)
+  - stop-loss order for every trade (config: order_types.stoploss_on_exchange = true). In a dry run Freqtrade simulates
+    it, so it works only while Freqtrade runs
 
 Sizing: each trade risks RISK_PER_TRADE of the account at its initial stop, STOP_ATR daily ATRs away. It reads
 the column `atr_d` (daily ATR in price units), which every strategy must add in populate_indicators.

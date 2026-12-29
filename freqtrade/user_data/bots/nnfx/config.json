@@ -1,0 +1,9 @@
+{
+  "dry_run": true,
+  "dry_run_wallet": 50000,
+  "exchange": {
+    "key": "",
+    "secret": "",
+    "demo_trading": false
+  }
+}
