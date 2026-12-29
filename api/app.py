@@ -13,6 +13,8 @@ Who may call what:
   - A user sees every trade and order of the bots in their entitlements (control.entitlements). Of the other bots
     they see one trade in five (trade id divisible by 5) and its orders; the rest come back with `locked: true` and
     their details set to null, and filters that would reveal them (pair, side, purpose) answer 403.
+  - Strategies are the same bots, slugs and entitlements, and a signal is one of their trades, so the same signals are
+    readable. A strategy's statistics are the same for every signed-in user.
 
 Sign-in is a 6-digit email code. The API calls Supabase Auth for the app, so the app never needs Supabase keys.
 The phone apps keep the refresh token themselves; the web app gets it as an HttpOnly cookie (tc_refresh).
@@ -30,6 +32,9 @@ Routes (interactive docs at /docs, schema at /openapi.json for client generation
   GET  /v1/bots/{slug}/trades/summary      counts and P&L for the same filters (no amounts without a subscription)
   GET  /v1/bots/{slug}/trades/{id}         one trade with its orders
   GET  /v1/bots/{slug}/orders              the bot's orders across all its trades, filtered and paginated
+  GET  /v1/strategies              the same bots as strategies: description, exit rule, teaser numbers
+  GET  /v1/strategies/{slug}/signals       one strategy's trades as signals, in percent only, filtered and paginated
+  GET  /v1/strategies/{slug}/statistics    win rate and result, in total and for the last 12 weeks or months
   GET  /v1/guides                  educational guides (Markdown files in guides/), without their text
   GET  /v1/guides/{slug}           one guide with its Markdown text
   GET  /v1/news/stories            no auth; market stories, newest first, filtered and paginated
@@ -1233,7 +1238,9 @@ def refuse_revealing_filters(full: bool, pair: str | None, side: Any, purpose: A
 # Freqtrade with its own database (`freqtrade_db`); the API reads it with the same read-only role.
 
 BOT_SLUG = r"^[a-z][a-z0-9-]{1,30}$"
-BOT_COLUMNS = "slug, name, strategy, summary, description, risk_note, freqtrade_db, exchange, live, public, sort"
+# exit_note is read this way because migration 008 adds it: before that it is null and the bot routes still work.
+BOT_COLUMNS = ("slug, name, strategy, summary, description, risk_note, freqtrade_db, exchange, live, public, sort, "
+               "to_jsonb(b) ->> 'exit_note' as exit_note")
 _registry: dict[str, dict] = {}
 _registry_at = 0.0
 _registry_lock = threading.Lock()
@@ -1249,7 +1256,7 @@ def registry() -> dict[str, dict]:
             raise HTTPException(503, "the bot registry is not configured on this server (TRADING_DSN)")
         try:
             with trading_pool.connection() as conn:
-                rows = conn.execute(f"select {BOT_COLUMNS} from control.bots order by sort, slug").fetchall()
+                rows = conn.execute(f"select {BOT_COLUMNS} from control.bots b order by sort, slug").fetchall()
         except psycopg.errors.UndefinedTable:
             raise HTTPException(503, "the bot registry does not exist yet; run bin/migrate on the server")
         _registry = {r["slug"]: r for r in rows}
@@ -1259,6 +1266,7 @@ def registry() -> dict[str, dict]:
 
 @dataclass(frozen=True)
 class BotAccess:
+    slug: str
     db: ConnectionPool
     full: bool  # subscribed (or the service token): every row readable
 
@@ -1269,7 +1277,7 @@ def bot_access(p: Caller,
     bot = registry().get(slug)
     if bot is None or not bot["public"]:
         raise HTTPException(404, "bot not found")
-    return BotAccess(bot_pool(bot["freqtrade_db"]), sees_everything(p, slug))
+    return BotAccess(slug, bot_pool(bot["freqtrade_db"]), sees_everything(p, slug))
 
 
 Bot = Annotated[BotAccess, Depends(bot_access)]
@@ -1421,6 +1429,330 @@ def list_orders(f: Annotated[OrderFilters, Depends()], limit: Limit = 50, offset
                 sort: OrderSort = Sort.newest) -> dict:
     """The original bot's orders; same as /v1/bots/{slug}/orders for it."""
     return orders_page(pool, f, limit, offset, sort)
+
+
+# ---------- strategies ----------
+# The app's Strategies tab. A strategy is a row of control.bots, a signal is one trade of its Freqtrade. A trade that
+# sells a part stays one signal; its `updates` say what happened. No amounts in USDT: results are percentages.
+
+# A signal exists once its entry order is filled, at least in part. Every query on signals reads from here, so the
+# list, its total and the statistics count the same ones.
+SIGNALS = """trades t where exists (
+  select 1 from orders o where o.ft_trade_id = t.id and o.filled > 0
+    and o.ft_order_side = case when t.is_short then 'sell' else 'buy' end)"""
+SIGNAL_COLUMNS = """
+  id, pair, base_currency, is_open, is_short, leverage, open_date, close_date, open_rate, close_rate, amount,
+  max_stake_amount, stop_loss, close_profit, realized_profit, exit_reason, price_precision
+"""
+# Freqtrade's exit reasons and the strategies' own exit tags, in the words the app translates. Anything else is `other`.
+CLOSE_REASONS = {
+    # emergency_exit: the price was already past the stop when Freqtrade placed the stop order
+    **dict.fromkeys(("stop_loss", "trailing_stop_loss", "stoploss_on_exchange", "emergency_exit"), "stop_loss"),
+    # roi: the target of TradelineNNFXQuick; day_target and the other two old tags: the first strategy, 2026-12-08
+    **dict.fromkeys(("target", "roi", "nnfx_tp1", "partial_exit", "day_target"), "target"),
+    **dict.fromkeys(("nnfx_exit", "rank_exit", "exit_signal", "custom_exit", "exit_before_event", "swing_trend_end"),
+                    "strategy_exit"),
+    **dict.fromkeys(("time_limit", "day_time_limit"), "time_limit"),
+    "force_exit": "manual",
+}
+PERIODS = 12  # weeks or months in the statistics
+
+
+class SignalStatus(str, Enum):
+    open = "open"
+    closed = "closed"
+    all = "all"
+
+
+class Period(str, Enum):
+    week = "week"
+    month = "month"
+
+
+def pct(ratio: Any) -> float | None:  # 0.015 -> 1.5
+    return None if ratio is None else round(float(ratio) * 100, 2) + 0.0  # + 0.0: a tiny loss is 0.0, not -0.0
+
+
+def fill_price(o: dict) -> float | None:
+    return num(o["average"] or o["price"] or o["ft_price"])
+
+
+def position_size(r: dict, orders: list[dict]) -> float:
+    """Amount bought (or sold short) at entry. Freqtrade's own `amount` shrinks when a part is sold."""
+    entry_side = "sell" if r["is_short"] else "buy"
+    return sum(float(o["filled"] or 0) for o in orders if o["ft_order_side"] == entry_side)
+
+
+def signal_updates(r: dict, orders: list[dict]) -> list[dict]:
+    """What happened to a signal, newest first. `orders` are the trade's, oldest first."""
+    entry_side = "sell" if r["is_short"] else "buy"
+    filled_at = lambda o: o["order_filled_date"] or o["order_date"]  # noqa: E731
+    events: list[tuple[datetime, str, float | None, float | None]] = []  # time, type, price, share sold
+
+    entry = next((o for o in orders if o["ft_order_side"] == entry_side and o["filled"]), None)
+    if entry:
+        events.append((filled_at(entry), "opened", fill_price(entry), None))
+
+    # Parts sold at the target. The order that closed the trade is `closed`, not a part.
+    size = position_size(r, orders)
+    exits = sorted((o for o in orders if o["ft_order_side"] != entry_side and o["filled"] and not o["ft_is_open"]),
+                   key=filled_at)
+    for o in exits if r["is_open"] else exits[:-1]:
+        if CLOSE_REASONS.get(o["ft_order_tag"]) == "target":
+            events.append((filled_at(o), "take_profit", fill_price(o), round(float(o["filled"]) / size * 100, 1)))
+
+    # Real moves of the stop. Freqtrade also places the same stop again (after a partial sale or a canceled exit), and
+    # rounding can shift a fixed stop by one price step. ft_price is the stop Freqtrade asked for, in case the exchange
+    # didn't return its own; `price` can be the fill of a stop that was hit, so it comes last.
+    step = 1.5 * float(r["price_precision"] or 0)
+    stops: list[tuple[datetime, float]] = []
+    for o in orders:
+        price = num(o["stop_price"] or o["ft_price"] or o["price"]) if o["ft_order_side"] == "stoploss" else None
+        if price and (not stops or abs(price - stops[-1][1]) > max(step, price * 1e-6)):
+            stops.append((o["order_date"], price))
+    last_of_day = {at.date(): (at, price) for at, price in stops[1:]}  # the first stop isn't a move
+    events += [(at, "stop_moved", price, None) for at, price in last_of_day.values()]
+
+    if not r["is_open"] and r["close_date"]:
+        events.append((r["close_date"], "closed", num(r["close_rate"]), None))
+    events.sort(key=lambda e: e[0])
+    return [{"type": kind, "at": iso(at), "price": price, "share_pct": share}
+            for at, kind, price, share in reversed(events)]
+
+
+def open_result_pct(r: dict, orders: list[dict], current: float | None) -> float | None:
+    """An open signal so far, in percent of its whole stake: the profit already taken by a partial sale (after fees)
+    plus the rest at the current price (before fees). Null without a price."""
+    open_rate, amount = num(r["open_rate"]), num(r["amount"])
+    # stake_amount shrinks with a partial sale, max_stake_amount doesn't. Old rows can lack it.
+    stake = num(r["max_stake_amount"]) or position_size(r, orders) * (open_rate or 0) / (num(r["leverage"]) or 1.0)
+    if current is None or not open_rate or not amount or not stake:
+        return None
+    diff = (current - open_rate) * amount
+    return pct(((num(r["realized_profit"]) or 0.0) + (-diff if r["is_short"] else diff)) / stake)
+
+
+def signal_json(r: dict, orders: list[dict], saved: dict[str, str], prices: dict[str, float]) -> dict:
+    """`saved` holds what the strategy stored on the trade (TradelineBase._save_take_profits)."""
+    is_open = r["is_open"]
+    current = prices.get(symbol(r["pair"])) if is_open else None
+    take_profit = num(saved.get("take_profit"))
+    return {
+        "id": r["id"],
+        "status": "open" if is_open else "closed",
+        "pair": r["pair"],
+        "coin": r["base_currency"] or r["pair"].partition("/")[0],
+        "side": "short" if r["is_short"] else "long",
+        "leverage": num(r["leverage"]) or 1.0,
+        "opened_at": iso(r["open_date"]),
+        "closed_at": None if is_open else iso(r["close_date"]),
+        "entry_price": num(r["open_rate"]),
+        "stop_loss": num(r["stop_loss"]) or None,
+        "take_profit": take_profit,
+        "take_profit_share_pct": num(saved.get("take_profit_share")) if take_profit is not None else None,
+        "current_price": current,
+        "close_price": None if is_open else num(r["close_rate"]),
+        # After a partial sale Freqtrade fills exit_reason, close_rate and close_profit of a trade that is still open.
+        "result_pct": open_result_pct(r, orders, current) if is_open else pct(r["close_profit"]),
+        "close_reason": None if is_open else CLOSE_REASONS.get(r["exit_reason"], "other"),
+        "updates": signal_updates(r, orders),
+    }
+
+
+def signals_page(db: ConnectionPool, status: SignalStatus, side: Side | None, limit: int, offset: int,
+                 sort: Sort) -> dict:
+    where = {SignalStatus.open: " and is_open", SignalStatus.closed: " and not is_open"}.get(status, "")
+    if side:
+        where += " and is_short" if side == Side.short else " and not is_short"
+    col = "close_date" if status == SignalStatus.closed else "open_date"
+    direction = "desc" if sort == Sort.newest else "asc"
+    with db.connection() as conn:
+        total = conn.execute(f"select count(*) as n from {SIGNALS}{where}").fetchone()["n"]
+        rows = conn.execute(
+            f"select {SIGNAL_COLUMNS} from {SIGNALS}{where} "
+            f"order by {col} {direction} nulls first, id {direction} limit %s offset %s",
+            [limit, offset],
+        ).fetchall()
+        ids = [r["id"] for r in rows]
+        orders: dict[int, list[dict]] = {i: [] for i in ids}
+        for o in conn.execute(
+            "select ft_trade_id, ft_order_side, ft_order_tag, ft_is_open, ft_price, price, average, stop_price, "
+            "filled, order_date, order_filled_date from orders where ft_trade_id = any(%s) order by order_date, id",
+            [ids],
+        ):
+            orders[o["ft_trade_id"]].append(o)
+        saved: dict[int, dict[str, str]] = {i: {} for i in ids}
+        for c in conn.execute(
+            "select ft_trade_id, cd_key, cd_value from trade_custom_data "
+            "where ft_trade_id = any(%s) and cd_key in ('take_profit', 'take_profit_share')",
+            [ids],
+        ):
+            saved[c["ft_trade_id"]][c["cd_key"]] = c["cd_value"]
+    prices = bybit_prices() if any(r["is_open"] for r in rows) else {}
+    nxt = offset + len(rows)
+    return {
+        "data": [signal_json(r, orders[r["id"]], saved[r["id"]], prices) for r in rows],
+        "pagination": {"limit": limit, "offset": offset, "total": total, "next_offset": nxt if nxt < total else None},
+    }
+
+
+def lock_signal(signal: dict, full: bool) -> dict:
+    signal = with_lock(signal, signal["id"], full, TRADE_KEPT_WHEN_LOCKED)
+    return {**signal, "updates": []} if signal["locked"] else signal
+
+
+_history: dict[str, tuple[float, list[dict] | None]] = {}
+
+
+def signal_history(slug: str, db: ConnectionPool) -> list[dict]:
+    """Every signal of a strategy, with only what the numbers below need. Cached for STATS_TTL seconds, for the list and
+    the statistics alike, so they agree."""
+    at, rows = _history.get(slug, (0.0, None))
+    if rows is not None and time.monotonic() - at < STATS_TTL:
+        return rows
+    try:
+        with db.connection(timeout=5) as conn:
+            rows = conn.execute(
+                f"select is_open, open_date, close_date, close_profit, close_profit_abs from {SIGNALS}").fetchall()
+    except psycopg.Error:
+        _history[slug] = (time.monotonic(), None)
+        raise
+    _history[slug] = (time.monotonic(), rows)
+    return rows
+
+
+def signal_totals(rows: list[dict]) -> dict:
+    closed = [r for r in rows if not r["is_open"]]
+    wins = sum(1 for r in closed if (r["close_profit_abs"] or 0) > 0)
+    results = [float(r["close_profit"]) for r in closed if r["close_profit"] is not None]
+    return {
+        "open": len(rows) - len(closed),
+        "closed": len(closed),
+        "wins": wins,
+        "losses": len(closed) - wins,
+        "win_rate_pct": round(wins / len(closed) * 100, 2) if closed else None,
+        "avg_result_pct": pct(sum(results) / len(results)) if results else None,
+        "best_result_pct": pct(max(results, default=None)),
+        "worst_result_pct": pct(min(results, default=None)),
+        "first_signal_at": iso(min((r["open_date"] for r in rows), default=None)),
+    }
+
+
+def strategy_stats(bot: dict) -> dict | None:
+    """Teaser numbers for the strategy list. None if the strategy's database can't answer; that is remembered for
+    STATS_TTL seconds too, so one unreachable database doesn't slow every list request."""
+    at, rows = _history.get(bot["slug"], (None, None))
+    if at is not None and rows is None and time.monotonic() - at < STATS_TTL:
+        return None
+    try:
+        t = signal_totals(signal_history(bot["slug"], bot_pool(bot["freqtrade_db"])))
+    except psycopg.Error as err:
+        log.warning("stats for strategy %s unavailable: %s", bot["slug"], err)
+        return None
+    return {
+        "open_signals": t["open"],
+        "closed_signals": t["closed"],
+        "win_rate_pct": t["win_rate_pct"],
+        "avg_result_pct": t["avg_result_pct"],
+        "first_signal_at": t["first_signal_at"],
+    }
+
+
+def period_starts(period: Period, today: date) -> list[date]:
+    """First days of the last PERIODS weeks (from Monday) or months, oldest first; the last one contains `today`."""
+    if period == Period.week:
+        monday = today - timedelta(days=today.weekday())
+        return [monday - timedelta(weeks=n) for n in reversed(range(PERIODS))]
+    month = today.year * 12 + today.month - 1  # months since year 0
+    return [date((month - n) // 12, (month - n) % 12 + 1, 1) for n in reversed(range(PERIODS))]
+
+
+def statistics_json(rows: list[dict], capital: float, period: Period, now: datetime) -> dict:
+    """Totals and the last PERIODS weeks or months (UTC). A signal counts where it closed. A period's result is the
+    profit of its signals in percent of the account when it started: the capital plus all profit closed before."""
+    closed = [r for r in rows if not r["is_open"] and r["close_date"]]
+    profit = lambda some: sum(float(r["close_profit_abs"] or 0) for r in some)  # noqa: E731
+    starts = period_starts(period, now.astimezone(timezone.utc).date())
+    account = capital + profit(r for r in closed if r["close_date"].date() < starts[0])
+    periods = []
+    for start, end in zip(starts, [*starts[1:], date.max]):
+        group = [r for r in closed if start <= r["close_date"].date() < end]
+        totals, gained = signal_totals(group), profit(group)
+        periods.append({
+            "start": start.isoformat(),
+            "closed": totals["closed"],
+            "wins": totals["wins"],
+            "losses": totals["losses"],
+            "win_rate_pct": totals["win_rate_pct"],
+            "result_pct": pct(gained / account) if group and account > 0 else None,
+        })
+        account += gained
+    return {
+        "period": period.value,
+        "totals": {**signal_totals(rows), "result_pct": pct(profit(closed) / capital)},
+        "periods": periods,
+    }
+
+
+def starting_capital(slug: str) -> float:
+    """The account a strategy started with, from its kill-switch row."""
+    assert trading_pool is not None  # registry() has answered, so it is there
+    with trading_pool.connection() as conn:
+        row = conn.execute("select capital_usdt from control.bot_state where bot = %s", [slug]).fetchone()
+    if row is None or row["capital_usdt"] <= 0:
+        raise HTTPException(503, "this strategy has no starting capital yet; run bin/migrate on the server")
+    return float(row["capital_usdt"])
+
+
+@app.get("/v1/strategies", tags=["strategies"], dependencies=[Auth])
+def list_strategies() -> dict:
+    """Every listed strategy with its texts and teaser numbers. `live` false means its signals are simulated. `stats`
+    is null while its database can't answer."""
+    return {
+        "data": [
+            {
+                "slug": b["slug"],
+                "name": b["name"],
+                "summary": b["summary"],
+                "description": b["description"],
+                "exit_note": b["exit_note"],
+                "risk_note": b["risk_note"],
+                "live": b["live"],
+                "stats": strategy_stats(b),
+            }
+            for b in registry().values()
+            if b["public"]
+        ],
+    }
+
+
+@app.get("/v1/strategies/{slug}/signals", tags=["strategies"])
+def list_signals(
+    bot: Bot,
+    status: Annotated[SignalStatus, Query(description="open, closed or all")] = SignalStatus.all,
+    side: Annotated[Side | None, Query(description="long or short; needs a subscription")] = None,
+    limit: Limit = 50,
+    offset: Offset = 0,
+    sort: Annotated[Sort, Query(description="By closing time with status=closed, else by opening time")] = Sort.newest,
+) -> dict:
+    """One strategy's signals, filtered and paginated. `result_pct` is the whole signal, including a part already sold.
+    Every signal has `locked`: without a subscription, only signals whose id is divisible by 5 are readable; the others
+    carry only id, status and dates, and the `side` filter answers 403 `subscription_required`."""
+    refuse_revealing_filters(bot.full, None, side)
+    page = signals_page(bot.db, status, side, limit, offset, sort)
+    page["data"] = [lock_signal(s, bot.full) for s in page["data"]]
+    return page
+
+
+@app.get("/v1/strategies/{slug}/statistics", tags=["strategies"])
+def strategy_statistics(
+    bot: Bot,
+    period: Annotated[Period, Query(description="week (from Monday) or month, in UTC")] = Period.week,
+) -> dict:
+    """Closed signals in numbers: totals, and the last 12 weeks or months. The same for every signed-in user, because
+    it names no coin and no signal. A period without a closed signal has `closed` 0 and null percentages."""
+    capital = starting_capital(bot.slug)
+    return {"data": statistics_json(signal_history(bot.slug, bot.db), capital, period, datetime.now(timezone.utc))}
 
 
 # ---------- guides ----------

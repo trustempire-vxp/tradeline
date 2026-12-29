@@ -215,6 +215,287 @@ def test_unknown_bot(client):
     assert client.get("/v1/bots/nope/trades", headers=auth(user_token())).status_code == 404
 
 
+# ---------- strategies ----------
+
+SIGNALS_URL = "/v1/strategies/nnfx/signals"
+STATISTICS_URL = "/v1/strategies/nnfx/statistics"
+
+
+def day(d: int, hour: int = 0, month: int = 12, year: int = 2026) -> datetime:
+    return datetime(year, month, d, hour)  # naive UTC, as Freqtrade stores it
+
+
+def signal_row(i: int, **changes) -> dict:
+    """A row of Freqtrade's trades table: 10 SOL bought at 100 on December 10, still open."""
+    return {"id": i, "pair": "SOL/USDT:USDT", "base_currency": "SOL", "is_open": True, "is_short": False,
+            "leverage": 1.0, "open_date": day(10, 8), "close_date": None, "open_rate": 100.0, "close_rate": None,
+            "amount": 10.0, "max_stake_amount": 1000.0, "stop_loss": 90.0, "close_profit": None,
+            "close_profit_abs": None, "realized_profit": 0.0, "exit_reason": None, "price_precision": 0.01, **changes}
+
+
+def order_row(trade_id: int, side: str, at: datetime, rate: float, amount: float = 10.0, **changes) -> dict:
+    """A row of its orders table. `side` is buy, sell or stoploss; a stop has no fill unless `changes` says so."""
+    stop = side == "stoploss"
+    return {"ft_trade_id": trade_id, "ft_order_side": side, "ft_order_tag": None, "ft_is_open": False,
+            "ft_price": rate, "price": rate, "average": None if stop else rate, "stop_price": rate if stop else None,
+            "filled": 0.0 if stop else amount, "order_date": at, "order_filled_date": None if stop else at, **changes}
+
+
+class Rows(list):
+    def fetchone(self):
+        return self[0]
+
+    def fetchall(self):
+        return self
+
+
+class FakeFreqtrade:
+    """A bot's database: answers the signal queries from lists. Filters and order are Postgres's work, see `sql`."""
+    def __init__(self):
+        self.trades: list[dict] = []
+        self.orders: list[dict] = []
+        self.saved: dict[int, dict[str, str]] = {}  # trade_custom_data
+        self.sql: list[str] = []
+
+    @contextmanager
+    def connection(self, timeout=None):
+        yield self
+
+    def execute(self, sql, params=None):
+        self.sql.append(sql)
+        if "from trade_custom_data" in sql:
+            return Rows({"ft_trade_id": i, "cd_key": k, "cd_value": v}
+                        for i, values in self.saved.items() for k, v in values.items())
+        if sql.startswith("select ft_trade_id"):
+            return Rows(sorted(self.orders, key=lambda o: o["order_date"]))
+        return Rows([{"n": len(self.trades)}] if "count(*)" in sql else self.trades)
+
+
+@pytest.fixture
+def strategy(client, monkeypatch):
+    """The client with one strategy, `nnfx`: put rows in `db`, prices in `prices`."""
+    db, prices = FakeFreqtrade(), {"SOLUSDT": 120.0}
+    row = {"slug": "nnfx", "name": "NNFX Trend", "strategy": "TradelineNNFX", "summary": "One line.",
+           "description": "How.", "exit_note": "How it closes.", "risk_note": None, "exchange": "bybit",
+           "live": False, "public": True, "freqtrade_db": "freqtrade"}
+    monkeypatch.setattr(api, "registry", lambda: {"nnfx": row, "secret": {**row, "slug": "secret", "public": False}})
+    monkeypatch.setattr(api, "bot_pool", lambda name: db)
+    monkeypatch.setattr(api, "bybit_prices", lambda: prices)
+    monkeypatch.setattr(api, "starting_capital", lambda slug: 1000.0)
+    api._history.clear()
+    client.db, client.prices = db, prices
+    client.signals = lambda query="", token=SERVICE_TOKEN: client.get(SIGNALS_URL + query, headers=auth(token))
+    return client
+
+
+def updates(signal: dict) -> list[tuple]:
+    return [(u["type"], u["at"][:13], u["price"], u["share_pct"]) for u in signal["updates"]]
+
+
+def test_strategies_need_a_token(strategy):
+    for url in ("/v1/strategies", SIGNALS_URL, STATISTICS_URL):
+        assert strategy.get(url).status_code == 401
+    assert strategy.get("/v1/strategies/secret/signals", headers=auth(user_token())).status_code == 404
+
+
+def test_strategy_list(strategy):
+    strategy.db.trades = [signal_row(1), closed_row(day(12), 5.0), closed_row(day(13), -2.0)]
+    body = strategy.get("/v1/strategies", headers=auth(user_token())).json()["data"]
+    assert body == [{  # no hidden strategy, and neither the exchange nor the Freqtrade class
+        "slug": "nnfx", "name": "NNFX Trend", "summary": "One line.", "description": "How.",
+        "exit_note": "How it closes.", "risk_note": None, "live": False,
+        "stats": {"open_signals": 1, "closed_signals": 2, "win_rate_pct": 50.0, "avg_result_pct": 1.5,
+                  "first_signal_at": "2026-12-01T00:00:00Z"},
+    }]
+
+
+def test_strategy_list_when_a_database_is_down(strategy, monkeypatch):
+    calls = []
+
+    def down(sql, params=None):
+        calls.append(sql)
+        raise api.psycopg.OperationalError("down")
+
+    monkeypatch.setattr(strategy.db, "execute", down)
+    for _ in range(2):
+        body = strategy.get("/v1/strategies", headers=auth(user_token())).json()["data"]
+        assert body[0]["stats"] is None
+    assert len(calls) == 1  # the failure is remembered for the list
+    assert strategy.get(STATISTICS_URL, headers=auth(user_token())).status_code == 503
+
+
+def test_locked_and_free_signals(strategy):
+    strategy.db.trades = [signal_row(4), signal_row(5), closed_row(day(12), 5.0, id=6, open_date=day(10, 8))]
+    strategy.db.orders = [order_row(i, "buy", day(10, 8), 100.0) for i in (4, 5, 6)]
+    strategy.db.saved = {4: {"take_profit": "110.0", "take_profit_share": "25.0"}}
+    rows = strategy.signals(token=user_token()).json()["data"]
+    assert [s["id"] for s in rows if not s["locked"]] == [5]  # an open one is readable too
+    assert rows[0] == {**dict.fromkeys(rows[1]), "id": 4, "locked": True, "status": "open",
+                       "opened_at": "2026-12-10T08:00:00Z", "updates": []}
+    assert rows[2]["closed_at"] == "2026-12-12T00:00:00Z" and rows[2]["result_pct"] is None
+    strategy.entitlements[USER] = frozenset({"nnfx"})
+    assert all(not s["locked"] and s["coin"] == "SOL" for s in strategy.signals(token=user_token()).json()["data"])
+
+
+def test_signal_filters(strategy):
+    r = strategy.signals("?side=short", user_token())
+    assert (r.status_code, r.json()["detail"]) == (403, "subscription_required")
+    assert strategy.db.sql == []
+    assert strategy.signals("?status=active").status_code == 422
+    strategy.signals("?side=short&status=closed&sort=oldest")
+    count, rows = strategy.db.sql[:2]
+    assert count.endswith(" and not is_open and is_short")
+    assert " and not is_open and is_short order by close_date asc" in rows
+    strategy.signals("?status=open", user_token())
+    assert " and is_open order by open_date desc" in strategy.db.sql[-3]
+
+
+def test_an_unfilled_entry_is_no_signal(strategy):
+    """The rule is in the SQL, so check that the list, its total and the statistics all read through it."""
+    assert "o.filled > 0" in api.SIGNALS and "when t.is_short then 'sell' else 'buy'" in api.SIGNALS
+    strategy.signals()
+    # The total, the rows, then the orders and the saved prices of those rows.
+    assert [api.SIGNALS in q for q in strategy.db.sql] == [True, True, False, False]
+    strategy.db.sql.clear()
+    strategy.get("/v1/strategies", headers=auth(user_token()))
+    strategy.get(STATISTICS_URL, headers=auth(user_token()))
+    assert len(strategy.db.sql) == 1 and api.SIGNALS in strategy.db.sql[0]  # one cached read for both
+
+
+def test_open_long_that_sold_a_part(strategy):
+    # 2.5 of 10 SOL sold at 110: 25 of profit. The other 7.5 at 120: 150. Together 17.5% of the 1,000 stake.
+    strategy.db.trades = [signal_row(1, amount=7.5, realized_profit=25.0, stop_loss=100.01, exit_reason="nnfx_tp1",
+                                     close_profit=0.025, close_profit_abs=25.0)]
+    strategy.db.orders = [
+        order_row(1, "buy", day(10, 8), 100.0),
+        order_row(1, "stoploss", day(10, 9), 90.0),
+        order_row(1, "sell", day(12, 9), 110.0, 2.5, ft_order_tag="nnfx_tp1"),
+        order_row(1, "stoploss", day(12, 10), 90.0),   # the same stop again, for the smaller position
+        order_row(1, "stoploss", day(12, 11), 100.0),  # moved to the entry price
+        order_row(1, "stoploss", day(13, 1), 100.01),  # Freqtrade rounded it by one price step
+        order_row(1, "sell", day(13, 2), 130.0, 1.0, ft_order_tag="nnfx_exit"),  # a timed-out exit isn't a take profit
+    ]
+    strategy.db.saved = {1: {"take_profit": "110.0", "take_profit_share": "25.0"}}
+    s = strategy.signals().json()["data"][0]
+    assert s["status"] == "open" and s["result_pct"] == 17.5 and s["current_price"] == 120.0
+    assert s["take_profit"] == 110.0 and s["take_profit_share_pct"] == 25.0
+    # Freqtrade already fills these for the part it sold; the signal isn't closed.
+    assert s["close_reason"] is None and s["close_price"] is None and s["closed_at"] is None
+    assert updates(s) == [
+        ("stop_moved", "2026-12-12T11", 100.0, None),
+        ("take_profit", "2026-12-12T09", 110.0, 25.0),
+        ("opened", "2026-12-10T08", 100.0, None),
+    ]
+
+
+def test_open_short_without_a_take_profit_or_max_stake(strategy):
+    strategy.db.trades = [signal_row(1, is_short=True, leverage=2.0, max_stake_amount=None, stop_loss=110.0)]
+    strategy.db.orders = [order_row(1, "sell", day(10, 8), 100.0)]
+    s = strategy.signals().json()["data"][0]
+    assert s["side"] == "short" and s["take_profit"] is None and s["take_profit_share_pct"] is None
+    assert s["result_pct"] == -40.0  # 20% up against a short, at 2x
+    strategy.prices.clear()  # Bybit doesn't answer
+    s = strategy.signals().json()["data"][0]
+    assert s["result_pct"] is None and s["current_price"] is None and s["entry_price"] == 100.0
+
+
+def test_closed_signal(strategy):
+    # Closed by the last sale. Freqtrade's own result, also when a part was sold before.
+    strategy.db.trades = [closed_row(day(14, 6), 30.0, close_profit=0.03, close_rate=104.0, realized_profit=30.0,
+                                     exit_reason="trailing_stop_loss")]
+    strategy.db.orders = [order_row(1, "buy", day(10, 8), 100.0),
+                          order_row(1, "sell", day(12, 9), 110.0, 5.0, ft_order_tag="nnfx_tp1"),
+                          order_row(1, "sell", day(14, 6), 104.0, 5.0, ft_order_tag="trailing_stop_loss")]
+    s = strategy.signals().json()["data"][0]
+    assert s["status"] == "closed" and s["result_pct"] == 3.0 and s["close_price"] == 104.0
+    assert s["close_reason"] == "stop_loss" and s["current_price"] is None
+    assert updates(s) == [("closed", "2026-12-14T06", 104.0, None), ("take_profit", "2026-12-12T09", 110.0, 50.0),
+                          ("opened", "2026-12-10T08", 100.0, None)]
+    # Closed whole at its target: only `closed`, there is no part.
+    strategy.db.trades = [closed_row(day(14, 6), 30.0, exit_reason="roi", close_rate=110.0)]
+    strategy.db.orders = [order_row(1, "buy", day(10, 8), 100.0),
+                          order_row(1, "sell", day(14, 6), 110.0, ft_order_tag="roi")]
+    s = strategy.signals().json()["data"][0]
+    assert s["close_reason"] == "target" and [u["type"] for u in s["updates"]] == ["closed", "opened"]
+
+
+def test_stop_moves_once_a_day(strategy):
+    strategy.db.trades = [signal_row(1)]
+    strategy.db.orders = [order_row(1, "buy", day(10), 100.0)] + [
+        order_row(1, "stoploss", day(d, h), price) for d, h, price in
+        ((10, 1, 90.0), (11, 1, 95.0), (11, 9, 97.0), (11, 23, 97.0), (12, 0, 97.0), (12, 1, 99.0))]
+    # Demo-exchange rows without a stop price: the last one was hit, so its `price` is the fill.
+    strategy.db.orders[-1].update(stop_price=None, price=None)
+    strategy.db.orders.append(order_row(1, "stoploss", day(13), 99.0, stop_price=None, price=98.2, filled=10.0))
+    moves = [u for u in updates(strategy.signals().json()["data"][0]) if u[0] == "stop_moved"]
+    assert moves == [("stop_moved", "2026-12-12T01", 99.0, None), ("stop_moved", "2026-12-11T09", 97.0, None)]
+
+
+def test_close_reasons(strategy):
+    known = {"stop_loss": "stop_loss", "stoploss_on_exchange": "stop_loss", "trailing_stop_loss": "stop_loss",
+             "emergency_exit": "stop_loss", "roi": "target", "target": "target", "nnfx_exit": "strategy_exit",
+             "rank_exit": "strategy_exit", "exit_signal": "strategy_exit", "time_limit": "time_limit",
+             "force_exit": "manual", "liquidation": "other", "sold_on_exchange": "other", None: "other"}
+    strategy.db.trades = [closed_row(day(12), 1.0, id=i, exit_reason=r) for i, r in enumerate(known, 1)]
+    assert [s["close_reason"] for s in strategy.signals().json()["data"]] == list(known.values())
+
+
+def closed_row(at: datetime, profit: float, **changes) -> dict:
+    """A closed signal with a profit in USDT on a stake of 100, opened on December 1."""
+    return signal_row(1, **{"is_open": False, "open_date": day(1), "close_date": at, "close_rate": 100.0,
+                            "close_profit": profit / 100, "close_profit_abs": profit, **changes})
+
+
+def statistics(rows: list[dict], period: str, now: datetime) -> dict:
+    return api.statistics_json(rows, 1000.0, api.Period(period), now.replace(tzinfo=timezone.utc))
+
+
+def test_weeks_start_on_monday_utc():
+    # December 20 is a Sunday, December 28 a Monday.
+    rows = [closed_row(datetime(2026, 12, 20, 23, 59, 59), 10.0), closed_row(day(21), -5.0), closed_row(day(28), 20.0)]
+    s = statistics(rows, "week", day(29, 12))
+    assert s["period"] == "week" and len(s["periods"]) == 12
+    assert [p["start"] for p in s["periods"]][:2] == ["2026-10-12", "2026-10-19"]
+    empty = {"start": "2026-12-07", "closed": 0, "wins": 0, "losses": 0, "win_rate_pct": None, "result_pct": None}
+    assert s["periods"][-4:] == [  # each result in percent of the account at the start of the week
+        empty,
+        {"start": "2026-12-14", "closed": 1, "wins": 1, "losses": 0, "win_rate_pct": 100.0, "result_pct": 1.0},
+        {"start": "2026-12-21", "closed": 1, "wins": 0, "losses": 1, "win_rate_pct": 0.0, "result_pct": -0.5},
+        {"start": "2026-12-28", "closed": 1, "wins": 1, "losses": 0, "win_rate_pct": 100.0, "result_pct": 1.99},
+    ]
+
+
+def test_months_across_a_new_year_and_a_losing_month():
+    rows = [closed_row(day(5, month=1, year=2026), 1000.0),  # before the 12 months: only makes the account bigger
+            closed_row(datetime(2026, 12, 31, 23, 59), -300.0), closed_row(day(30), 100.0),
+            closed_row(day(1, month=1, year=2027), 90.0)]
+    s = statistics(rows, "month", day(2, month=1, year=2027))
+    assert [p["start"] for p in s["periods"]] == [f"2026-{m:02}-01" for m in range(2, 13)] + ["2027-01-01"]
+    december, january = s["periods"][-2:]
+    assert (december["closed"], december["win_rate_pct"], december["result_pct"]) == (2, 50.0, -10.0)  # -200 of 2,000
+    assert (january["closed"], january["result_pct"]) == (1, 5.0)  # 90 of 1,800
+    assert s["totals"]["closed"] == 4 and s["totals"]["result_pct"] == 89.0  # 890 of the 1,000 it started with
+
+
+def test_statistics_are_the_same_for_every_user(strategy):
+    strategy.db.trades = [signal_row(2), closed_row(day(12), 5.0), closed_row(day(13), -2.0)]
+    free = strategy.get(f"{STATISTICS_URL}?period=month", headers=auth(user_token())).json()["data"]
+    assert free["totals"] == {
+        "open": 1, "closed": 2, "wins": 1, "losses": 1, "win_rate_pct": 50.0, "avg_result_pct": 1.5,
+        "best_result_pct": 5.0, "worst_result_pct": -2.0, "result_pct": 0.3, "first_signal_at": "2026-12-01T00:00:00Z"}
+    assert set(free) == {"period", "totals", "periods"}
+    assert free == strategy.get(f"{STATISTICS_URL}?period=month", headers=auth(SERVICE_TOKEN)).json()["data"]
+    assert strategy.get(f"{STATISTICS_URL}?period=year", headers=auth(user_token())).status_code == 422
+
+
+def test_statistics_without_signals_or_money():
+    s = statistics([], "week", day(29))
+    assert s["totals"]["closed"] == 0 and s["totals"]["win_rate_pct"] is None and s["totals"]["result_pct"] == 0.0
+    assert s["totals"]["best_result_pct"] is None and s["totals"]["first_signal_at"] is None
+    broke = statistics([closed_row(day(15), -1000.0), closed_row(day(22), 5.0)], "week", day(29))
+    assert [p["result_pct"] for p in broke["periods"][-3:]] == [-100.0, None, None]  # nothing left to divide by
+
+
 # ---------- sign-in ----------
 
 def test_send_code_creates_the_account_with_name_and_consent(client):

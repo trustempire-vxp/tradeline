@@ -14,6 +14,8 @@ Safety, before every entry and on every loop:
 
 Sizing: each trade risks RISK_PER_TRADE of the account at its initial stop, STOP_ATR daily ATRs away. It reads
 the column `atr_d` (daily ATR in price units), which every strategy must add in populate_indicators.
+
+For the app: a strategy with a take-profit price returns it from take_profit(), and the base saves it on the trade.
 """
 import logging
 import os
@@ -23,6 +25,8 @@ import psycopg
 from pandas import DataFrame
 
 from freqtrade.enums import RunMode
+from freqtrade.exchange import price_to_precision
+from freqtrade.persistence import Trade
 from freqtrade.strategy import IStrategy
 
 logger = logging.getLogger(__name__)
@@ -139,6 +143,29 @@ class TradelineBase(IStrategy):
         stake = equity * self.RISK_PER_TRADE / (dist / current_rate) / leverage
         return max(min(stake, max_stake), min_stake or 0)
 
+    # ---------- take-profit price, for the app ----------
+    def take_profit(self, trade) -> tuple[float, float] | None:
+        """The price where the strategy takes profit and the part of the trade it sells there (1.0 = all), or None: no
+        such price, or not known yet. Only for display: the strategy's own exit rules decide when to sell."""
+        return None
+
+    def _save_take_profits(self) -> None:
+        """Keeps take_profit() on every open trade as `take_profit` (price) and `take_profit_share` (percent), which
+        api/app.py reads. Writes only when the price changed. A failure is logged and changes nothing else."""
+        try:
+            for trade in Trade.get_open_trades():
+                target = self.take_profit(trade)
+                if target is None:
+                    continue
+                price = price_to_precision(float(target[0]), trade.price_precision, trade.precision_mode_price)
+                if price != price or price == trade.get_custom_data("take_profit"):
+                    continue                  # not a number yet, or already saved
+                trade.set_custom_data("take_profit_share", target[1] * 100)
+                trade.set_custom_data("take_profit", price)
+        except Exception as err:
+            Trade.rollback()
+            logger.warning(f"take-profit prices not saved: {err}")
+
     # ---------- safety: do not remove ----------
     def leverage(self, pair, current_time, current_rate, proposed_leverage, max_leverage,
                  entry_tag, side, **kwargs) -> float:
@@ -151,7 +178,8 @@ class TradelineBase(IStrategy):
         - BTC or ETH: lock ALL new entries and notify on Telegram.
         - any other traded coin: lock new entries on THAT coin only, logged without a message.
         The lock runs PRICE_GUARD_LOCK_MIN from the candle where the move happened, so the same
-        spike cannot keep extending it. Stale 1m data (feed stuck) is skipped with a warning."""
+        spike cannot keep extending it. Stale 1m data (feed stuck) is skipped with a warning.
+        It also saves the take-profit prices for the app (_save_take_profits)."""
         if self.dp is None or self._simulating():
             return
         if getattr(self, "_pair_guard_until", None) is None:
@@ -199,6 +227,7 @@ class TradelineBase(IStrategy):
                                    f"no new entries on {pair} until {until:%H:%M} UTC")
                 if prev is None or until > prev:
                     self._pair_guard_until[pair] = until
+        self._save_take_profits()             # last, so it can never get in the way of the price guard
 
     def confirm_trade_entry(self, pair, order_type, amount, rate, time_in_force,
                             current_time, entry_tag, side, **kwargs) -> bool:

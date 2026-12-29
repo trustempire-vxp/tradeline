@@ -76,3 +76,11 @@ class TradelineNNFX(TradelineNNFXBase):
                 trade.set_custom_data("tp1_reached", True)
             return -(trade.stake_amount * self.TP1_SHARE), "nnfx_tp1"
         return None
+
+    def take_profit(self, trade) -> tuple[float, float] | None:
+        """For the app: the price adjust_trade_position waits for."""
+        atr = trade.get_custom_data("entry_atr")                     # read only: _entry_atr() decides when it is set
+        if not atr:
+            return None
+        sign = -1 if trade.is_short else 1
+        return trade.open_rate + sign * self.TP1_ATR * atr, self.TP1_SHARE
