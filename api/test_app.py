@@ -82,6 +82,7 @@ SESSION = {
 @pytest.fixture
 def client(monkeypatch):
     entitlements: dict[str, frozenset[str]] = {}
+    shown: dict[str, frozenset[str]] = {}
     calls: list[tuple[str, dict | None, dict]] = []
     replies: dict[str, FakeResponse] = {}
 
@@ -95,6 +96,7 @@ def client(monkeypatch):
     })
     monkeypatch.setattr(api, "bot_pool", lambda db: db)
     monkeypatch.setattr(api, "entitled_bots", lambda uid: entitlements.get(uid, frozenset()))
+    monkeypatch.setattr(api, "demo_trades_shown", lambda uid: shown.get(uid, frozenset()))
     monkeypatch.setattr(api, "trades_page", lambda db, f, limit, offset, sort: {
         "data": [trade(i) for i in range(1, 11)], "pagination": {}})
     monkeypatch.setattr(api, "orders_page", lambda db, f, limit, offset, sort: {
@@ -110,7 +112,7 @@ def client(monkeypatch):
     monkeypatch.setattr(api.requests, "post", fake_post)
     api._hits.clear()
     c = TestClient(api.app)
-    c.entitlements, c.calls, c.replies = entitlements, calls, replies
+    c.entitlements, c.shown, c.calls, c.replies = entitlements, shown, calls, replies
     return c
 
 
@@ -145,6 +147,12 @@ def test_me(client):
             {"slug": "nnfx", "name": "NNFX Trend", "live": False},
             {"slug": "momentum", "name": "Momentum Rotation", "live": False},
         ],
+        "strategies": [
+            {"slug": "nnfx", "name": "NNFX Trend", "live": False, "trading": "off", "subscribed": True,
+             "show_demo_trades": False},
+            {"slug": "momentum", "name": "Momentum Rotation", "live": False, "trading": "off", "subscribed": True,
+             "show_demo_trades": False},
+        ],
     }
     assert client.get("/v1/me", headers=auth(SERVICE_TOKEN)).status_code == 403
 
@@ -152,6 +160,8 @@ def test_me(client):
 def test_me_without_subscriptions(client):
     body = client.get("/v1/me", headers=auth(user_token())).json()["data"]
     assert body["entitled_bots"] == [] and body["subscriptions"] == []
+    # Every listed strategy is there to subscribe to, but older apps draw each of `subscriptions` as subscribed.
+    assert [(s["slug"], s["subscribed"]) for s in body["strategies"]] == [("nnfx", False), ("momentum", False)]
 
 
 def test_me_when_the_registry_is_down(client, monkeypatch):
@@ -161,7 +171,87 @@ def test_me_when_the_registry_is_down(client, monkeypatch):
     monkeypatch.setattr(api, "registry", down)
     client.entitlements[USER] = frozenset({"nnfx"})
     body = client.get("/v1/me", headers=auth(user_token())).json()["data"]
-    assert body["entitled_bots"] == ["nnfx"] and body["subscriptions"] is None
+    assert body["entitled_bots"] == ["nnfx"] and body["subscriptions"] is None and body["strategies"] is None
+
+
+# ---------- the "Show demo trades" switch ----------
+
+class SettingsPool:
+    """The billing pool on a table with these subscriptions. It only knows how to update one."""
+    def __init__(self, *slugs: str, error: Exception | None = None):
+        self.shown, self.error = dict.fromkeys(slugs, False), error
+
+    @contextmanager
+    def connection(self):
+        yield self
+
+    def execute(self, sql, params):
+        if self.error:
+            raise self.error
+        assert sql.startswith("update control.entitlements set show_demo_trades = %s where user_id = %s and bot_slug = %s")
+        assert "expires_at > now()" in sql
+        show, user, slug = params
+        assert user == USER
+        if slug not in self.shown:
+            return SimpleNamespace(rowcount=0)
+        self.shown[slug] = show
+        return SimpleNamespace(rowcount=1)
+
+
+def switch(client, slug: str, show=True, token: str | None = None):
+    return client.post(f"/v1/me/strategies/{slug}/demo-trades", json={"show": show}, headers=auth(token or user_token()))
+
+
+def test_the_demo_trades_switch_is_saved_for_a_subscriber(client, monkeypatch):
+    table = SettingsPool("nnfx")
+    monkeypatch.setattr(api, "billing_pool", table)
+    r = switch(client, "nnfx")
+    assert (r.status_code, r.content, table.shown) == (204, b"", {"nnfx": True})
+    assert switch(client, "nnfx", False).status_code == 204 and table.shown == {"nnfx": False}
+
+
+def test_without_a_subscription_the_switch_is_refused_and_no_row_is_made(client, monkeypatch):
+    table = SettingsPool("nnfx")
+    monkeypatch.setattr(api, "billing_pool", table)
+    r = switch(client, "momentum")
+    assert (r.status_code, r.json()["detail"]) == (403, "subscription_required")
+    assert table.shown == {"nnfx": False}
+
+
+def test_the_switch_needs_a_user_a_listed_strategy_and_a_bool(client, monkeypatch):
+    table = SettingsPool("nnfx", "secret")
+    monkeypatch.setattr(api, "billing_pool", table)
+    assert client.post("/v1/me/strategies/nnfx/demo-trades", json={"show": True}).status_code == 401
+    assert switch(client, "nnfx", token=SERVICE_TOKEN).status_code == 403
+    assert switch(client, "secret").status_code == switch(client, "nope").status_code == 404
+    assert switch(client, "nnfx", None).status_code == 422
+    assert table.shown == {"nnfx": False, "secret": False}
+
+
+def test_the_switch_is_off_without_the_role_or_the_column(client, monkeypatch):
+    monkeypatch.setattr(api, "billing_pool", None)
+    assert switch(client, "nnfx").status_code == 503
+    monkeypatch.setattr(api, "billing_pool", SettingsPool(error=api.psycopg.errors.UndefinedColumn("no")))
+    r = switch(client, "nnfx")
+    assert r.status_code == 503 and "bin/migrate" in r.json()["detail"]
+
+
+def test_the_switch_is_limited_per_user(client, monkeypatch):
+    monkeypatch.setattr(api, "billing_pool", SettingsPool("nnfx"))
+    assert [switch(client, "nnfx").status_code for _ in range(31)] == [204] * 30 + [429]
+
+
+def test_me_shows_the_switch_only_for_a_subscription(client):
+    client.entitlements[USER], client.shown[USER] = frozenset({"nnfx"}), frozenset({"nnfx", "momentum"})
+    body = client.get("/v1/me", headers=auth(user_token())).json()["data"]
+    assert [(s["slug"], s["show_demo_trades"]) for s in body["strategies"]] == [("nnfx", True), ("momentum", False)]
+
+
+def test_the_browser_may_save_the_switch(client):
+    r = client.options("/v1/me/strategies/nnfx/demo-trades", headers={
+        "Origin": "https://tradecentar.com", "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization,content-type"})
+    assert r.status_code == 200 and r.headers["access-control-allow-origin"] == "https://tradecentar.com"
 
 
 # ---------- free tier ----------
@@ -585,6 +675,7 @@ def test_trading_is_demo_or_real(bybit):
     for live, name in ((False, "demo"), (True, "real")):
         bybit.switch(live)
         assert [s["trading"] for s in bybit.ask("/v1/strategies").json()["data"]] == [name, "off"]
+        assert [s["trading"] for s in bybit.ask("/v1/me").json()["data"]["strategies"]] == [name, "off"]
         assert all(bybit.ask(url).status_code == 200 for url in TRADING_URLS)
 
 
@@ -603,6 +694,7 @@ def test_the_bybit_row_is_never_a_bot_of_its_own(bybit):
     for url in ("/v1/bots", "/v1/strategies"):
         assert [b["slug"] for b in bybit.ask(url).json()["data"]] == ["nnfx", "momentum"]
     assert [b["slug"] for b in bybit.ask("/v1/me").json()["data"]["subscriptions"]] == ["nnfx"]
+    assert [b["slug"] for b in bybit.ask("/v1/me").json()["data"]["strategies"]] == ["nnfx", "momentum"]
     for path in ("bots/nnfx-bybit/trades", "bots/nnfx-bybit/trades/5", "bots/nnfx-bybit/trades/summary",
                  "bots/nnfx-bybit/orders", "strategies/nnfx-bybit/signals", "strategies/nnfx-bybit/statistics",
                  "strategies/nnfx-bybit/trades"):

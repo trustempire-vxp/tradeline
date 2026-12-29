@@ -188,7 +188,12 @@ Its loss limits can't work like that. Transfer more USDT first. Nothing was swit
 
   echo
   echo "$strategy now trades on Bybit with $([ "$mode" = real ] && echo "REAL money" || echo "demo money")."
-  echo "The first trade comes with the strategy's next signal. The app shows the Trades tab within a minute. Check now:"
+  if [ "$mode" = real ]; then
+    echo "Everyone in the app sees its Trades tab within a minute."
+  else
+    echo "In the app, subscribers see its Trades tab after they switch on \"Show demo trades\" on their Account page."
+  fi
+  echo "The first trade comes with the strategy's next signal. Check now:"
   after_start
 }
 
