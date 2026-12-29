@@ -3,8 +3,8 @@ Tradeline API: read-only JSON over HTTP for the mobile/web app.
 
 Reads each bot's Freqtrade `trades` and `orders` tables (one database per bot, listed in
 control.bots), the news collector's tables, the bot registry and the entitlements (database `trading`) with the
-read-only `reporter` role. It cannot place, change or close a trade. Its one write is the RevenueCat webhook, which
-keeps the entitlements current with a role that can write only that table.
+read-only `reporter` role. It cannot place, change or close a trade. It writes one table, the entitlements, with a role
+that can write only that one: the RevenueCat webhook, a user's "Show demo trades" choice and account deletion.
 
 Who may call what:
   - News and health: anyone.
@@ -27,7 +27,8 @@ Routes (interactive docs at /docs, schema at /openapi.json for client generation
   POST /v1/auth/email/verify       no auth; checks the code, returns an access token (+ refresh token or cookie)
   POST /v1/auth/refresh            no auth; a new access token from the refresh token or cookie
   POST /v1/auth/logout             ends the session and clears the cookie
-  GET  /v1/me                      the signed-in user and the bots they are subscribed to
+  GET  /v1/me                      the signed-in user, their subscriptions and every strategy they could subscribe to
+  POST /v1/me/strategies/{slug}/demo-trades  show or hide a subscribed strategy's demo trades in the app
   POST /v1/webhooks/revenuecat     RevenueCat only (shared secret): re-reads a customer's subscriptions
   GET  /v1/bots                    the trading bots: strategy, description, live or demo, teaser numbers
   GET  /v1/bots/{slug}/trades              one bot's trades, filtered and paginated
@@ -118,6 +119,7 @@ VERIFY_FAILS_PER_EMAIL = (5, 600)  # wrong codes for one email before it has to 
 VERIFY_PER_IP = (30, 600)
 REFRESH_PER_IP = (60, 600)
 DELETE_PER_USER = (5, 600)
+DEMO_TRADES_PER_USER = (30, 60)  # the "Show demo trades" switches
 ENTITLEMENTS_TTL = 30  # seconds a user's entitlements are reused
 # Subscriptions: RevenueCat calls /v1/webhooks/revenuecat, which re-reads the customer from RevenueCat and updates
 # control.entitlements. Off (503) until all three are set.
@@ -318,6 +320,20 @@ def entitled_bots(user_id: str) -> frozenset[str]:
             _entitlements.clear()
         _entitlements[user_id] = (time.monotonic(), bots)
     return bots
+
+
+def demo_trades_shown(user_id: str) -> frozenset[str]:
+    """Subscribed strategies whose demo trades this user wants to see. Not cached: the app reads /v1/me right after it
+    saved the switch. Read through the row's JSON, so before migration 010 every switch is off instead of an error."""
+    if trading_pool is None:
+        return frozenset()
+    with trading_pool.connection() as conn:
+        rows = conn.execute(
+            "select bot_slug from control.entitlements e where user_id = %s "
+            "and (expires_at is null or expires_at > now()) and to_jsonb(e) ->> 'show_demo_trades' = 'true'",
+            [user_id],
+        ).fetchall()
+    return frozenset(r["bot_slug"] for r in rows)
 
 
 def sees_everything(p: Principal, slug: str) -> bool:
@@ -735,20 +751,31 @@ def logout(creds: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)
 def me(p: Caller) -> dict:
     """The signed-in user and the bots they are subscribed to (every trade and order readable).
     `entitled_bots` lists the slugs; `subscriptions` adds each listed bot's name and `live` flag for display,
-    in list order, and is null while the bot registry can't answer."""
+    in list order. `strategies` is every listed strategy, in the same order: `subscribed`, `trading` as in
+    /v1/strategies, and `show_demo_trades`, the user's switch for a subscribed one. `subscriptions` and `strategies`
+    are null while the bot registry can't answer."""
     if p.kind != "user" or p.user_id is None:
         raise HTTPException(403, "the service token has no user")
     entitled = entitled_bots(p.user_id)
     try:
-        bots = registry()
+        listed = [b for b in registry().values() if b["public"]]
     except HTTPException as err:
         log.warning("/v1/me without bot names: %s", err.detail)
-        subscriptions = None
+        subscriptions = strategies = None
     else:
-        subscriptions = [
-            {"slug": b["slug"], "name": b["name"], "live": b["live"]}
-            for b in bots.values()
-            if b["slug"] in entitled and b["public"]
+        shown = demo_trades_shown(p.user_id) if entitled else frozenset()
+        subscriptions = [{"slug": b["slug"], "name": b["name"], "live": b["live"]}
+                         for b in listed if b["slug"] in entitled]
+        strategies = [
+            {
+                "slug": b["slug"],
+                "name": b["name"],
+                "live": b["live"],
+                "trading": trading(b),
+                "subscribed": b["slug"] in entitled,
+                "show_demo_trades": b["slug"] in entitled and b["slug"] in shown,
+            }
+            for b in listed
         ]
     return {
         "data": {
@@ -757,6 +784,7 @@ def me(p: Caller) -> dict:
             "name": p.name,
             "entitled_bots": sorted(entitled),
             "subscriptions": subscriptions,
+            "strategies": strategies,
         },
     }
 
@@ -1293,6 +1321,35 @@ def bot_access(p: Caller,
 
 
 Bot = Annotated[BotAccess, Depends(bot_access)]
+
+
+class DemoTradesRequest(BaseModel):
+    show: bool
+
+
+@app.post("/v1/me/strategies/{slug}/demo-trades", tags=["auth"], status_code=204, response_class=Response)
+def show_demo_trades(bot: Bot, body: DemoTradesRequest, p: Caller) -> Response:
+    """The user's "Show demo trades" switch for one strategy they subscribe to: whether the app shows its Trades tab
+    while the owner trades it with demo money. It only saves the choice; trading isn't touched."""
+    if p.kind != "user" or p.user_id is None:
+        raise HTTPException(403, "the service token has no user")
+    if billing_pool is None:
+        raise HTTPException(503, "subscriptions are not configured on this server")
+    check_limit("demo-trades", p.user_id, DEMO_TRADES_PER_USER)
+    try:
+        with billing_pool.connection() as conn:
+            # Only ever an update: a row in this table is a subscription, so an insert would give one away.
+            saved = conn.execute(
+                "update control.entitlements set show_demo_trades = %s "
+                "where user_id = %s and bot_slug = %s and (expires_at is null or expires_at > now())",
+                [body.show, p.user_id, bot.slug],
+            ).rowcount
+    except psycopg.errors.UndefinedColumn:
+        log.error("control.entitlements has no show_demo_trades: run bin/migrate")
+        raise HTTPException(503, "not available yet; run bin/migrate on the server")
+    if not saved:
+        raise subscription_required()
+    return Response(status_code=204, headers=NO_STORE)
 
 
 _stats: dict[str, tuple[float, dict | None]] = {}

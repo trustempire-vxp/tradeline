@@ -53,7 +53,8 @@ It also serves `/terms` and `/privacy`, which the apps' Terms and Privacy links 
 
 `api` serves Freqtrade's trades and the collected market news as JSON. It reads the `freqtrade` and
 `trading` databases with the read-only `reporter` role, so it can't place, change or close anything. Its only write is
-`control.entitlements`, through the RevenueCat webhook and a role of its own (see "Subscriptions").
+`control.entitlements`, with a role of its own: the RevenueCat webhook (see "Subscriptions"), a user's "Show demo trades"
+switch and account deletion.
 
 Who may call what:
 
@@ -107,7 +108,8 @@ Supabase for the app, so the Supabase keys stay on the server. Set up once:
 | `POST /v1/auth/refresh` `{"refresh_token"?}` | a new access token from the refresh token, or from the cookie when none is sent; 401 `no_session` / `session_expired`; 60 per address per 10 minutes |
 | `POST /v1/auth/logout` | ends the session (send the access token as Bearer) and clears the cookie (204) |
 | `POST /v1/auth/account/delete` | deletes the signed-in user (send the access token as Bearer): the RevenueCat customer, their `control.entitlements` rows, then the Supabase user; clears the cookie (204). 503: nothing or only a part was deleted and the account still exists, so call it again. App Store and Google Play subscriptions go on until the user cancels them |
-| `GET /v1/me` | `{"data": {"id", "email", "name", "entitled_bots": [slug], "subscriptions": [{"slug", "name", "live"}]}}`; `subscriptions` is null while the bot registry is unavailable |
+| `GET /v1/me` | `{"data": {"id", "email", "name", "entitled_bots": [slug], "subscriptions": [{"slug", "name", "live"}], "strategies": [{"slug", "name", "live", "trading", "subscribed", "show_demo_trades"}]}}`; `strategies` is every listed one, subscribed or not. `subscriptions` and `strategies` are null while the bot registry is unavailable |
+| `POST /v1/me/strategies/{slug}/demo-trades` `{"show": bool}` | saves the user's "Show demo trades" switch for a strategy they subscribe to (204; 403 `subscription_required` otherwise; 30 per user per minute). It only shows or hides the Trades tab in the app while `trading` is `demo`; `bin/bybit` starts and stops the trading |
 
 The phone apps keep the refresh token in the device's secure store (`"refresh": "body"`). The web app asks for
 `"refresh": "cookie"`: the API puts it in the `tc_refresh` cookie (HttpOnly, Secure, `SameSite=Lax`, path
@@ -366,7 +368,8 @@ Closing five or more trades at once can start the `MaxDrawdown` pause, so `nnfx`
 
 Each strategy can also trade on your own Bybit account, with demo money or real money. A second Freqtrade does that, next
 to the simulation. The app's signals and statistics keep coming from the simulation. While it is on, the strategy gets a
-Trades tab in the app, which never shows amounts.
+Trades tab in the app, which never shows amounts. With real money everyone sees the tab; with demo money only subscribers
+who switched on "Show demo trades" for that strategy on their Account page (off at the start).
 
 ```bash
 bin/bybit status                  # what is on
