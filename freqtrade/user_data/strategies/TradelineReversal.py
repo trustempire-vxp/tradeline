@@ -117,3 +117,8 @@ class TradelineReversal(TradelineBase):
         stop = trade.open_rate - sign * self._stop_dist(trade.open_rate, atr, trade.leverage)
         return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short,
                                       leverage=trade.leverage)
+
+    def take_profit(self, trade) -> tuple[float, float] | None:
+        """For the app: the 20-day average at the last closed candle. It moves with every candle."""
+        row = self._last_row(trade.pair)
+        return None if row is None else (row["mean"], 1.0)

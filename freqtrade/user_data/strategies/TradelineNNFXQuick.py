@@ -60,3 +60,11 @@ class TradelineNNFXQuick(TradelineNNFXBase):
         sign = -1 if trade.is_short else 1
         stop = trade.open_rate - sign * self._stop_dist(trade.open_rate, atr, trade.leverage)
         return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short, leverage=trade.leverage)
+
+    def take_profit(self, trade) -> tuple[float, float] | None:
+        """For the app: the target of custom_roi as a price."""
+        atr = trade.get_custom_data("entry_atr")  # read only: _entry_atr() decides when it is set
+        if not atr:
+            return None
+        sign = -1 if trade.is_short else 1
+        return trade.open_rate + sign * self.TARGET_ATR * atr, 1.0

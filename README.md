@@ -201,6 +201,32 @@ python3 -m venv /tmp/apivenv && /tmp/apivenv/bin/pip install -r api/requirements
 /tmp/apivenv/bin/python -m pytest api
 ```
 
+### Strategies and signals
+
+The app's Strategies tab. A strategy is a row of `control.bots` (same slugs, order and subscriptions as `/v1/bots`), and
+a signal is one trade of its Freqtrade. A trade that sells a part stays one signal. A trade counts once its entry order
+is filled. Results are percentages, never USDT.
+
+| Route | Returns |
+|---|---|
+| `GET /v1/strategies` | the strategies: name, summary, description, `exit_note` (how a signal closes), risk note, `live` (false = simulated) and teaser `stats` |
+| `GET /v1/strategies/{slug}/signals` | signals with entry, stop loss, take profit, result and `updates` (opened, stop moved, part sold, closed); `status` = `open`, `closed` or `all` (default), `side` = `long` or `short`, `limit` (1-200, default 50), `offset`, `sort` = `newest` or `oldest` |
+| `GET /v1/strategies/{slug}/statistics?period=week` (or `month`) | totals and the last 12 weeks (from Monday) or months, in UTC: win rate, and profit in percent of the account at the start of the period |
+
+- Without a subscription one signal in five is readable, as for trades, and `side` answers 403. Every signed-in user gets
+  the same statistics.
+- The take-profit price comes from the strategy: its `take_profit()` says it, `TradelineBase` saves it on the open trade
+  (in Freqtrade's `trade_custom_data`). It is only shown; no exit reads it. Closed trades from before this change have
+  none.
+- The account at the start is `capital_usdt` of the strategy's `control.bot_state` row plus the profit closed before.
+- The texts come from migration `008`. The API also runs before it, with `exit_note` null.
+
+```bash
+git pull && bin/migrate && docker compose up -d --build
+# `up` doesn't reload changed strategies, and TradelineBase.py is part of all four:
+docker compose restart freqtrade freqtrade-nnfx-quick freqtrade-momentum freqtrade-reversal
+```
+
 ### Bots
 
 Each trading bot is a row in `control.bots` (slug, name, strategy, texts for the app, its Freqtrade database,
