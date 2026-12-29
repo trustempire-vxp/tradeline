@@ -1,0 +1,16 @@
+{
+  "bot_name": "reversal",
+  "exchange": {
+    "pair_whitelist": [
+      "BTC/USDT:USDT",
+      "ETH/USDT:USDT",
+      "XRP/USDT:USDT",
+      "LINK/USDT:USDT",
+      "SOL/USDT:USDT",
+      "TRX/USDT:USDT"
+    ]
+  },
+  "pairlists": [
+    { "method": "StaticPairList" }
+  ]
+}

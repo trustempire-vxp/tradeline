@@ -1,5 +1,5 @@
-# Tradeline stack for a Hetzner CAX11 (ARM64, 4 GB). With two bots at 700 MB per Freqtrade the limits add up to
-# 3,996 MB, leaving almost nothing for the host: watch docker stats and the kernel log for OOM kills.
+# Tradeline stack for a Hetzner CAX21 (ARM64, 8 GB). With four bots at 700 MB per Freqtrade the limits add up to
+# 5,396 MB, so it doesn't fit on a CAX11 (4 GB).
 # cloudflared runs on the HOST as a systemd service (see build checklist, Phase 4),
 # so nothing here publishes a port except on 127.0.0.1 for the tunnel.
 
@@ -52,8 +52,7 @@ services:
 
   # One Freqtrade per bot in control.bots (db/init/migrations). Each has its own database, config overlay,
   # secrets (its own Bybit sub-account and Telegram bot), log file and FreqUI port, and obeys its own kill
-  # switch (TRADELINE_BOT = its slug). 700 MB each (FT_MEM_LIMIT in .env); raise it after moving to a
-  # bigger server.
+  # switch (TRADELINE_BOT = its slug). 700 MB each (FT_MEM_LIMIT in .env).
   # Bot nnfx: the original service (database `freqtrade`, the main secrets.json, FreqUI on 8080).
   freqtrade:
     <<: *freqtrade
@@ -70,23 +69,57 @@ services:
     ports:
       - "127.0.0.1:8080:8080"   # FreqUI / REST API, reached only through the tunnel
 
+  # Bot nnfx-quick.
+  freqtrade-nnfx-quick:
+    <<: *freqtrade
+    environment:
+      PG_GUARD_DSN: postgresql://guard:${PG_GUARD_PASSWORD}@postgres:5432/trading
+      TRADELINE_BOT: nnfx-quick
+    # Not the main secrets.json: that one holds nnfx's Bybit key and Telegram token.
+    command: >
+      trade
+      --config user_data/config.json
+      --config user_data/bots/nnfx-quick/config.json
+      --config user_data/bots/nnfx-quick/secrets.json
+      --strategy TradelineNNFXQuick
+      --logfile user_data/logs/freqtrade-nnfx-quick.log
+      --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade_nnfx_quick
+    ports:
+      - "127.0.0.1:8084:8080"   # its FreqUI / REST API, reached only through the tunnel
+
   # Bot momentum.
   freqtrade-momentum:
     <<: *freqtrade
     environment:
       PG_GUARD_DSN: postgresql://guard:${PG_GUARD_PASSWORD}@postgres:5432/trading
       TRADELINE_BOT: momentum
-    # Not the main secrets.json: that one holds nnfx's Bybit key and Telegram token.
     command: >
       trade
       --config user_data/config.json
       --config user_data/bots/momentum/config.json
       --config user_data/bots/momentum/secrets.json
-      --strategy TradelineStrategy
+      --strategy TradelineMomentum
       --logfile user_data/logs/freqtrade-momentum.log
       --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade_momentum
     ports:
       - "127.0.0.1:8083:8080"   # its FreqUI / REST API, reached only through the tunnel
+
+  # Bot reversal: six coins, listed in its config.json.
+  freqtrade-reversal:
+    <<: *freqtrade
+    environment:
+      PG_GUARD_DSN: postgresql://guard:${PG_GUARD_PASSWORD}@postgres:5432/trading
+      TRADELINE_BOT: reversal
+    command: >
+      trade
+      --config user_data/config.json
+      --config user_data/bots/reversal/config.json
+      --config user_data/bots/reversal/secrets.json
+      --strategy TradelineReversal
+      --logfile user_data/logs/freqtrade-reversal.log
+      --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade_reversal
+    ports:
+      - "127.0.0.1:8085:8080"   # its FreqUI / REST API, reached only through the tunnel
 
   watchdog:
     <<: *common
