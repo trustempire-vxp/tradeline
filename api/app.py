@@ -15,6 +15,8 @@ Who may call what:
     their details set to null, and filters that would reveal them (pair, side, purpose) answer 403.
   - Strategies are the same bots, slugs and entitlements, and a signal is one of their trades, so the same signals are
     readable. A strategy's statistics are the same for every signed-in user.
+  - A strategy the owner also trades on Bybit (off by default) has a second row in control.bots, `<slug>-bybit`. No
+    route knows that slug: its trades and orders are under the strategy, with the strategy's subscription.
 
 Sign-in is a 6-digit email code. The API calls Supabase Auth for the app, so the app never needs Supabase keys.
 The phone apps keep the refresh token themselves; the web app gets it as an HttpOnly cookie (tc_refresh).
@@ -35,6 +37,9 @@ Routes (interactive docs at /docs, schema at /openapi.json for client generation
   GET  /v1/strategies              the same bots as strategies: description, exit rule, teaser numbers
   GET  /v1/strategies/{slug}/signals       one strategy's trades as signals, in percent only, filtered and paginated
   GET  /v1/strategies/{slug}/statistics    win rate and result, in total and for the last 12 weeks or months
+  GET  /v1/strategies/{slug}/trades        its trades on Bybit, like signals; 404 `trading_off` while that is off
+  GET  /v1/strategies/{slug}/trades/summary  the same trades in numbers
+  GET  /v1/strategies/{slug}/orders        the orders of those trades, without amounts
   GET  /v1/guides                  educational guides (Markdown files in guides/), without their text
   GET  /v1/guides/{slug}           one guide with its Markdown text
   GET  /v1/news/stories            no auth; market stories, newest first, filtered and paginated
@@ -60,7 +65,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Callable, Literal
 from urllib.parse import quote
 
 import jwt
@@ -837,7 +842,7 @@ def save_paid_bots(user_id: str, bots: dict[str, datetime | None]) -> None:
     with billing_pool.connection() as conn:  # one transaction
         for slug, ends in bots.items():
             known = conn.execute("select 1 from control.bots where slug = %s", [slug]).fetchone()
-            if known is None:
+            if known is None or slug.endswith(BYBIT_SUFFIX):  # nobody subscribes to a strategy's Bybit row
                 log.error("RevenueCat entitlement %s%s matches no bot in control.bots", RC_ENTITLEMENT, slug)
                 continue
             conn.execute(
@@ -1064,7 +1069,8 @@ def trades_summary(db: ConnectionPool, f: Filters) -> dict:
 
 ORDER_COLUMNS = """
   o.id, o.ft_trade_id, o.ft_order_side, o.order_type, o.status, o.side, o.price, o.average, o.amount,
-  o.filled, o.cost, o.order_date, o.order_filled_date, o.ft_order_tag
+  o.filled, o.cost, o.order_date, o.order_filled_date, o.ft_order_tag, o.ft_is_open, o.ft_price, o.ft_amount,
+  o.stop_price
 """
 
 
@@ -1175,7 +1181,18 @@ class OrderFilters:
         return (" where " + " and ".join(clauses)) if clauses else "", params
 
 
-def orders_page(db: ConnectionPool, f: OrderFilters, limit: int, offset: int, sort: Sort) -> dict:
+def order_with_trade(r: dict) -> dict:
+    return {
+        **order_json(r),
+        "trade_id": r["ft_trade_id"],
+        "pair": r["pair"],
+        "trade_side": "short" if r["is_short"] else "long",
+        "leverage": num(r["leverage"]) or 1.0,
+    }
+
+
+def orders_page(db: ConnectionPool, f: "OrderFilters | StrategyOrderFilters", limit: int, offset: int, sort: Sort,
+                to_json: Callable[[dict], dict] = order_with_trade) -> dict:
     """Orders across all trades. Each carries its trade's id, pair, side and leverage."""
     where, params = f.where()
     direction = "desc" if sort == Sort.newest else "asc"
@@ -1189,16 +1206,7 @@ def orders_page(db: ConnectionPool, f: OrderFilters, limit: int, offset: int, so
         ).fetchall()
     nxt = offset + len(rows)
     return {
-        "data": [
-            {
-                **order_json(r),
-                "trade_id": r["ft_trade_id"],
-                "pair": r["pair"],
-                "trade_side": "short" if r["is_short"] else "long",
-                "leverage": num(r["leverage"]) or 1.0,
-            }
-            for r in rows
-        ],
+        "data": [to_json(r) for r in rows],
         "pagination": {"limit": limit, "offset": offset, "total": total, "next_offset": nxt if nxt < total else None},
     }
 
@@ -1238,16 +1246,19 @@ def refuse_revealing_filters(full: bool, pair: str | None, side: Any, purpose: A
 # Freqtrade with its own database (`freqtrade_db`); the API reads it with the same read-only role.
 
 BOT_SLUG = r"^[a-z][a-z0-9-]{1,30}$"
-# exit_note is read this way because migration 008 adds it: before that it is null and the bot routes still work.
-BOT_COLUMNS = ("slug, name, strategy, summary, description, risk_note, freqtrade_db, exchange, live, public, sort, "
-               "to_jsonb(b) ->> 'exit_note' as exit_note")
+BYBIT_SUFFIX = "-bybit"  # slug of the row that trades a strategy on Bybit; control.bots checks it (migration 009)
+# exit_note and trades_for are read this way because migrations 008 and 009 add them: before that they are null and the
+# bot routes still work.
+BOT_COLUMNS = ("slug, name, strategy, summary, description, risk_note, freqtrade_db, exchange, live, public, enabled, "
+               "sort, to_jsonb(b) ->> 'exit_note' as exit_note, to_jsonb(b) ->> 'trades_for' as trades_for")
 _registry: dict[str, dict] = {}
 _registry_at = 0.0
 _registry_lock = threading.Lock()
 
 
 def registry() -> dict[str, dict]:
-    """All bots by slug, in list order (sort, slug), cached for REGISTRY_TTL seconds."""
+    """All bots by slug, in list order (sort, slug), cached for REGISTRY_TTL seconds. A row that trades a strategy on
+    Bybit isn't in here by its own slug, so no route can serve or list it: it hangs on its strategy as `bybit`."""
     global _registry, _registry_at
     with _registry_lock:
         if _registry_at and time.monotonic() - _registry_at < REGISTRY_TTL:
@@ -1259,7 +1270,8 @@ def registry() -> dict[str, dict]:
                 rows = conn.execute(f"select {BOT_COLUMNS} from control.bots b order by sort, slug").fetchall()
         except psycopg.errors.UndefinedTable:
             raise HTTPException(503, "the bot registry does not exist yet; run bin/migrate on the server")
-        _registry = {r["slug"]: r for r in rows}
+        bybit = {r["trades_for"]: r for r in rows if r["trades_for"]}
+        _registry = {r["slug"]: {**r, "bybit": bybit.get(r["slug"])} for r in rows if not r["trades_for"]}
         _registry_at = time.monotonic()
         return _registry
 
@@ -1604,10 +1616,10 @@ def lock_signal(signal: dict, full: bool) -> dict:
 _history: dict[str, tuple[float, list[dict] | None]] = {}
 
 
-def signal_history(slug: str, db: ConnectionPool) -> list[dict]:
-    """Every signal of a strategy, with only what the numbers below need. Cached for STATS_TTL seconds, for the list and
-    the statistics alike, so they agree."""
-    at, rows = _history.get(slug, (0.0, None))
+def signal_history(key: str, db: ConnectionPool) -> list[dict]:
+    """Every signal of a strategy, with only what the numbers below need. Cached under `key` for STATS_TTL seconds, for the
+    list and the statistics alike, so they agree. `key` is the strategy's slug, or the database of its Bybit trades."""
+    at, rows = _history.get(key, (0.0, None))
     if rows is not None and time.monotonic() - at < STATS_TTL:
         return rows
     try:
@@ -1615,9 +1627,9 @@ def signal_history(slug: str, db: ConnectionPool) -> list[dict]:
             rows = conn.execute(
                 f"select is_open, open_date, close_date, close_profit, close_profit_abs from {SIGNALS}").fetchall()
     except psycopg.Error:
-        _history[slug] = (time.monotonic(), None)
+        _history[key] = (time.monotonic(), None)
         raise
-    _history[slug] = (time.monotonic(), rows)
+    _history[key] = (time.monotonic(), rows)
     return rows
 
 
@@ -1704,15 +1716,24 @@ def starting_capital(slug: str) -> float:
     return float(row["capital_usdt"])
 
 
+def trading(bot: dict) -> Literal["off", "demo", "real"]:
+    """Whether the owner also trades this strategy on Bybit, from the row that `bin/bybit` switches."""
+    row = bot.get("bybit")
+    if not row or not row["enabled"]:
+        return "off"
+    return "real" if row["live"] else "demo"
+
+
 @app.get("/v1/strategies", tags=["strategies"], dependencies=[Auth])
 def list_strategies() -> dict:
-    """Every listed strategy with its texts and teaser numbers. `live` false means its signals are simulated. `stats`
-    is null while its database can't answer."""
+    """Every listed strategy with its texts and teaser numbers. `trading` says whether the owner also trades it on Bybit:
+    off, demo or real. `live` false means its signals are simulated. `stats` is null while its database can't answer."""
     return {
         "data": [
             {
                 "slug": b["slug"],
                 "name": b["name"],
+                "trading": trading(b),
                 "summary": b["summary"],
                 "description": b["description"],
                 "exit_note": b["exit_note"],
@@ -1753,6 +1774,119 @@ def strategy_statistics(
     it names no coin and no signal. A period without a closed signal has `closed` 0 and null percentages."""
     capital = starting_capital(bot.slug)
     return {"data": statistics_json(signal_history(bot.slug, bot.db), capital, period, datetime.now(timezone.utc))}
+
+
+# ---------- a strategy's trades on Bybit ----------
+# Off by default. While `bin/bybit` has it on, a second Freqtrade trades the strategy on the owner's Bybit account. These
+# routes read that Freqtrade's database; signals and statistics never do. No amounts, quantities or balance in any answer:
+# they would tell every user how much money the owner has.
+
+def bybit_access(bot: Bot) -> BotAccess:
+    """The Bybit row of the strategy named in the path. `full` follows the strategy's subscription. It goes by its
+    database's name: demo and real trades are in different databases, so their cached numbers never mix."""
+    strategy = registry().get(bot.slug, {})
+    if trading(strategy) == "off":
+        raise HTTPException(404, "trading_off")
+    db = strategy["bybit"]["freqtrade_db"]
+    return BotAccess(db, bot_pool(db), bot.full)
+
+
+BybitBot = Annotated[BotAccess, Depends(bybit_access)]
+
+
+class StrategyPurpose(str, Enum):
+    entry = "entry"
+    exit = "exit"
+    stop_loss = "stop_loss"
+
+
+ENTRY_SIDE = "case when t.is_short then 'sell' else 'buy' end"  # Freqtrade names an order after its side
+
+
+class StrategyOrderFilters:
+    def __init__(
+        self,
+        status: Annotated[OrderStatus, Query(description="open, filled, canceled or all")] = OrderStatus.all,
+        purpose: Annotated[StrategyPurpose | None, Query(
+            description="entry, exit or stop_loss; needs a subscription")] = None,
+        side: Annotated[Side | None, Query(description="The trade's side: long or short; needs a subscription")] = None,
+    ):
+        self.status, self.purpose, self.side = status, purpose, side
+
+    def where(self) -> tuple[str, list]:
+        """The same three states and purposes as strategy_order_json: every order has exactly one of each."""
+        clauses = {
+            OrderStatus.open: ["o.ft_is_open"],
+            OrderStatus.filled: ["not o.ft_is_open", "coalesce(o.filled, 0) > 0"],
+            OrderStatus.canceled: ["not o.ft_is_open", "coalesce(o.filled, 0) = 0"],
+        }.get(self.status, [])
+        if self.purpose:
+            clauses.append({
+                StrategyPurpose.entry: f"o.ft_order_side = {ENTRY_SIDE}",
+                StrategyPurpose.exit: f"o.ft_order_side not in ('stoploss', {ENTRY_SIDE})",
+                StrategyPurpose.stop_loss: "o.ft_order_side = 'stoploss'",
+            }[self.purpose])
+        if self.side:
+            clauses.append("t.is_short" if self.side == Side.short else "not t.is_short")
+        return (" where " + " and ".join(clauses)) if clauses else "", []
+
+
+def strategy_order_json(r: dict) -> dict:
+    entry_side, exit_side = ("sell", "buy") if r["is_short"] else ("buy", "sell")
+    stop = r["ft_order_side"] == "stoploss"
+    filled, amount = num(r["filled"]) or 0.0, num(r["amount"] or r["ft_amount"])
+    return {
+        "id": r["id"],
+        "trade_id": r["ft_trade_id"],
+        "status": "open" if r["ft_is_open"] else "filled" if filled else "canceled",
+        "purpose": "stop_loss" if stop else "entry" if r["ft_order_side"] == entry_side else "exit",
+        "type": r["order_type"] or "unknown",
+        "order_side": exit_side if stop else r["ft_order_side"],
+        "pair": r["pair"],
+        "coin": r["pair"].partition("/")[0],
+        "side": "short" if r["is_short"] else "long",
+        "leverage": num(r["leverage"]) or 1.0,
+        # A stop loss: its trigger, as in signal_updates. Freqtrade's own ft_price when Bybit returned none.
+        "price": num((r["stop_price"] or r["ft_price"] or r["price"]) if stop else (r["price"] or r["ft_price"])),
+        "average_price": num(r["average"]),
+        "filled_pct": min(round(filled / amount * 100, 1), 100.0) if amount else 0.0,
+        "created_at": iso(r["order_date"]),
+        "filled_at": iso(r["order_filled_date"]),
+    }
+
+
+@app.get("/v1/strategies/{slug}/trades", tags=["strategies"])
+def list_strategy_trades(
+    bot: BybitBot,
+    status: Annotated[SignalStatus, Query(description="open, closed or all")] = SignalStatus.all,
+    side: Annotated[Side | None, Query(description="long or short; needs a subscription")] = None,
+    limit: Limit = 50,
+    offset: Offset = 0,
+    sort: Annotated[Sort, Query(description="By closing time with status=closed, else by opening time")] = Sort.newest,
+) -> dict:
+    """The strategy's trades on Bybit, with the fields, filters and locks of its signals. Ids and prices are the trades'
+    own: they don't match the signals'. 404 `trading_off` while the strategy isn't traded on Bybit."""
+    return list_signals(bot, status, side, limit, offset, sort)
+
+
+@app.get("/v1/strategies/{slug}/trades/summary", tags=["strategies"])
+def strategy_trades_summary(bot: BybitBot) -> dict:
+    """All its trades on Bybit in numbers, the same for every signed-in user. 404 `trading_off` while it is off."""
+    totals = signal_totals(signal_history(bot.slug, bot.db))
+    totals["first_trade_at"] = totals.pop("first_signal_at")
+    return {"data": totals}
+
+
+@app.get("/v1/strategies/{slug}/orders", tags=["strategies"])
+def list_strategy_orders(bot: BybitBot, f: Annotated[StrategyOrderFilters, Depends()], limit: Limit = 50,
+                         offset: Offset = 0, sort: OrderSort = Sort.newest) -> dict:
+    """The orders of its trades on Bybit. `filled_pct` is the filled part of the order; there is no amount. Without a
+    subscription only the orders of free trades (id divisible by 5) are readable, and the `side` and `purpose` filters
+    answer 403 `subscription_required`. 404 `trading_off` while the strategy isn't traded on Bybit."""
+    refuse_revealing_filters(bot.full, None, f.side, f.purpose)
+    page = orders_page(bot.db, f, limit, offset, sort, strategy_order_json)
+    page["data"] = [with_lock(o, o["trade_id"], bot.full, ORDER_KEPT_WHEN_LOCKED) for o in page["data"]]
+    return page
 
 
 # ---------- guides ----------

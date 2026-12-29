@@ -1,6 +1,7 @@
 # Tradeline
 
 Freqtrade bots that simulate trades (dry run) on Bybit's public USDT perpetual prices, without a Bybit account or key.
+Each strategy can also trade on the owner's Bybit account. That is an option, switched off (see "Trading on Bybit").
 They run on a Hetzner CAX21 (ARM64, 8 GB), each with its own strategy, database and automatic kill switch, plus a
 multi-source news collector, a veto-only AI analyst (Claude), and n8n for reports.
 
@@ -29,6 +30,7 @@ multi-source news collector, a veto-only AI analyst (Claude), and n8n for report
 | `freqtrade-nnfx-quick` | Bot `nnfx-quick`, the same with `TradelineNNFXQuick`, its own Telegram bot, FreqUI on 127.0.0.1:8084 | Simulated |
 | `freqtrade-momentum` | Bot `momentum`, the same with `TradelineMomentum`, FreqUI on 127.0.0.1:8083 | Simulated |
 | `freqtrade-reversal` | Bot `reversal`, the same with `TradelineReversal` and only six coins, FreqUI on 127.0.0.1:8085 | Simulated |
+| `freqtrade-<slug>-bybit` | Off until `bin/bybit on <slug>`: the same strategy on the owner's Bybit account, FreqUI on 127.0.0.1:8086 to 8089 | On Bybit: demo money or real money |
 | `postgres` | Trades, kill switch, news, vetoes. Separate role per service | - |
 | `watchdog` | Trips each bot's kill switch on daily loss, drawdown, exchange errors, stale heartbeat | No |
 | `news` | RSS, Finnhub, CryptoPanic, GDELT, economic calendar; dedup, urgency, blackouts | No |
@@ -209,12 +211,17 @@ is filled. Results are percentages, never USDT.
 
 | Route | Returns |
 |---|---|
-| `GET /v1/strategies` | the strategies: name, summary, description, `exit_note` (how a signal closes), risk note, `live` (false = simulated) and teaser `stats` |
+| `GET /v1/strategies` | the strategies: name, `trading` (`off`, `demo` or `real`: also traded on Bybit), summary, description, `exit_note` (how a signal closes), risk note, `live` (false = simulated) and teaser `stats` |
 | `GET /v1/strategies/{slug}/signals` | signals with entry, stop loss, take profit, result and `updates` (opened, stop moved, part sold, closed); `status` = `open`, `closed` or `all` (default), `side` = `long` or `short`, `limit` (1-200, default 50), `offset`, `sort` = `newest` or `oldest` |
 | `GET /v1/strategies/{slug}/statistics?period=week` (or `month`) | totals and the last 12 weeks (from Monday) or months, in UTC: win rate, and profit in percent of the account at the start of the period |
+| `GET /v1/strategies/{slug}/trades` | its trades on Bybit: the same fields, filters and paging as signals |
+| `GET /v1/strategies/{slug}/trades/summary` | all of them in numbers: open, closed, wins, losses, win rate, average, best and worst result |
+| `GET /v1/strategies/{slug}/orders` | their orders: `purpose` = `entry`, `exit` or `stop_loss`, `status` = `open`, `filled`, `canceled` or `all` (default), `side`, `limit`, `offset`, `sort` |
 
 - Without a subscription one signal in five is readable, as for trades, and `side` answers 403. Every signed-in user gets
   the same statistics.
+- The last three answer `404 trading_off` while the strategy isn't traded on Bybit. They follow the strategy's
+  subscription (`purpose` answers 403 too), and none of them has an amount, so nobody sees the size of the account.
 - The take-profit price comes from the strategy: its `take_profit()` says it, `TradelineBase` saves it on the open trade
   (in Freqtrade's `trade_custom_data`). It is only shown; no exit reads it. Closed trades from before this change have
   none.
@@ -355,25 +362,48 @@ starts with. Do this in order, on the server:
 
 Closing five or more trades at once can start the `MaxDrawdown` pause, so `nnfx` may open nothing for up to 24 hours.
 
-### Trading on Bybit again (later)
+### Trading on Bybit (option, switched off)
 
-The trading code is still there, and so is its guard against real money (`TradelineBase.py`). To put `nnfx` back on Bybit
-demo:
+Each strategy can also trade on your own Bybit account, with demo money or real money. A second Freqtrade does that, next
+to the simulation. The app's signals and statistics keep coming from the simulation. While it is on, the strategy gets a
+Trades tab in the app, which never shows amounts.
 
-1. Run `bin/killswitch on nnfx "back to Bybit"`, then close its simulated trades with `/forceexit all`. They don't exist
-   on Bybit.
-2. Create an API key in Bybit demo trading and put `key` and `secret` in `freqtrade/user_data/secrets.json` on the server.
-   Never put them in `bots/nnfx/config.json`: that file is in git. `secrets.json` already has `dry_run: false` and
-   `demo_trading: true`.
-3. Remove the line `--config user_data/bots/nnfx/config.json` from `compose.yaml`, then `docker compose up -d` on the
-   server.
-4. Set `capital_usdt` (the command is in step 6 above) to the balance of the Bybit account minus the profit of all closed
-   `nnfx` trades, because the watchdog adds that profit itself. Then run `bin/killswitch reset nnfx`, so the old peak
-   doesn't count as a loss, and `bin/killswitch off nnfx`.
+```bash
+bin/bybit status                  # what is on
+bin/bybit on nnfx                 # demo money
+bin/bybit on nnfx --real-money    # real money
+bin/bybit off nnfx                # stop
+```
 
-Bybit then holds the stops again. The other bots work the same way with their own `secrets.json`: a Bybit sub-account and
-key for each, `dry_run` set to `false` and `demo_trading` to `true`. Real money also needs `demo_trading: false` and
-`TRADELINE_ALLOW_REAL_MONEY: "yes"` under `environment` in the bot's service.
+Before you switch one on:
+
+1. **Memory.** Each one needs about 400 MB (limit 700 MB), and the server has 4 GB. `free -m` must show at least 700 MB as
+   `available`. If it doesn't, rescale the server to 8 GB first.
+2. **Its own Bybit sub-account.** Every strategy needs one, with its own key. Two strategies in one account would close each
+   other's trades. Put USDT in its Unified Trading account and don't trade there yourself.
+3. **The API key.** Read-Write, and under Contract: Orders and Positions. **Never Withdrawal.** Bind it to the server's IP
+   address: a key without one expires after 90 days. A key for demo money is made inside Bybit's Demo Trading.
+4. **Demo first**, for some weeks. For real money the Terms in `site/` must change before you start: they say that no real
+   trades are placed.
+
+`on` asks for the key and secret (you won't see them), checks them with Bybit, starts the Freqtrade and prints what to look
+at. It refuses a key that can withdraw or can't trade, a key or account that another strategy uses, and an account without
+USDT or with open trades. For real money it also asks for a daily loss limit and a drawdown limit, and you type a sentence
+to confirm. If a step fails, it switches everything off again. For a strategy that is already on, `on` replaces its key.
+
+`off` stops new trades at once, then waits until the open ones are closed. That can take days: press Ctrl-C and run it again
+later, its Freqtrade keeps managing them. Then it stops the Freqtrade and removes the key from the server. Delete the key in
+Bybit too.
+
+While it is on:
+
+- It is a bot of its own, `nnfx-bybit`, with its own kill switch: `bin/killswitch on nnfx-bybit "reason"`. `all` includes it.
+- Its loss limits count from the balance at the start. After you move USDT in or out, run `off` and `on` again.
+- After changing a strategy restart it too: `docker compose restart freqtrade-nnfx-bybit`.
+- Demo trades are in the database `freqtrade_nnfx_bybit`, real ones in `freqtrade_nnfx_bybit_real`. `off` deletes neither.
+
+It works through a hidden row in `control.bots` (`trades_for` = the strategy), a service behind a compose profile, and lines
+in `.env` (`COMPOSE_PROFILES`, `BYBIT_REAL_<STRATEGY>`). Let `bin/bybit` write all three.
 
 ## Safety model
 
@@ -387,7 +417,8 @@ Plus the price guard (a 15% range in 5 one-minute candles blocks entries for 30 
 it's BTC or ETH, with a Telegram message; only on that coin otherwise, logged) and Freqtrade
 protections (cooldown, stoploss guard, max drawdown). A tripped kill switch doesn't touch open trades: they keep their
 stop-loss. The stops are simulated, so they work only while that bot's Freqtrade runs. If the price passes a stop while it
-is down, the trade stays open until Freqtrade runs again.
+is down, the trade stays open until Freqtrade runs again. Only a strategy that trades on Bybit has its stops there: they
+work without the server too. Real money needs `BYBIT_REAL_<STRATEGY>=yes`, or every entry is blocked.
 
 Kill switch limits live in `control.bot_state`, one row per bot (defaults: 5% daily loss, 10% drawdown, 5 errors
 in 10 minutes; `capital_usdt` from `CAPITAL_USDT` in `.env` when the bot was added). `nnfx`, `nnfx-quick` and `momentum` have a
@@ -457,5 +488,5 @@ The FOMC dates in `sources.yaml` need a yearly update from federalreserve.gov.
 `bin/gen-secrets` marks them as skip-worktree (git ignores your local edits, so `git add -A` can't pick up keys) and turns on
 `.githooks/pre-commit`, which refuses any commit with a filled-in key. Run it once on every fresh clone
 before typing a key. If a template change upstream ever makes `git pull` complain about these files:
-`git update-index --no-skip-worktree .env freqtrade/user_data/secrets.json freqtrade/user_data/bots/*/secrets.json && git stash && git pull && git stash pop`,
+`git update-index --no-skip-worktree .env $(git ls-files 'freqtrade/user_data/*secrets.json') && git stash && git pull && git stash pop`,
 then run `bin/gen-secrets` again.

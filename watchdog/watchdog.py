@@ -126,17 +126,19 @@ def pnl(ft: psycopg.Connection) -> tuple[float, float, float]:
 class Bot:
     """What the watchdog remembers about one bot between loops."""
 
-    def __init__(self, slug: str, name: str, db: str):
+    def __init__(self, slug: str, name: str, db: str, on_bybit: bool):
         self.slug, self.name, self.db = slug, name, db
+        self.on_bybit = on_bybit   # its orders and stops are on Bybit; the others only simulate them
         self.dsn = make_conninfo(FREQTRADE_DSN, dbname=db)
         self.tail = LogTail(f"{LOG_DIR}/freqtrade-{slug}.log")
         self.known: dict[str, str] | None = None   # active trips last seen; None until the first loop
 
 
-def enabled_bots() -> list[tuple[str, str, str]]:
+def enabled_bots() -> list[tuple[str, str, str, bool]]:
+    """trades_for is read this way because migration 009 adds it: without it every bot is a simulation."""
     with psycopg.connect(TRADING_DSN, connect_timeout=5) as tr:
-        return tr.execute("select slug, name, freqtrade_db from control.bots "
-                          "where enabled order by sort, slug").fetchall()
+        return tr.execute("select slug, name, freqtrade_db, to_jsonb(b) ->> 'trades_for' is not null "
+                          "from control.bots b where enabled order by sort, slug").fetchall()
 
 
 def upsert_trip(tr, bot: str, rule: str, reason: str, clears_at: datetime | None, details: dict) -> None:
@@ -217,8 +219,8 @@ def loop_once(bot: Bot) -> bool:
     known = bot.known
     for rule, text in trips.items():
         if rule not in known:
-            tg.send(f"{bot.name}: kill switch ON: {text}. No new entries; "
-                    "open trades keep their stops while Freqtrade runs.")
+            stops = "on Bybit" if bot.on_bybit else "while Freqtrade runs"
+            tg.send(f"{bot.name}: kill switch ON: {text}. No new entries; open trades keep their stops {stops}.")
     for rule in known:
         if rule not in trips:
             tg.send(f"{bot.name}: kill switch rule cleared: {rule}." + ("" if trips else " Trading resumes."))
@@ -237,9 +239,9 @@ def check_all(bots: dict[str, Bot]) -> bool:
     except Exception as err:
         log.exception("reading control.bots failed: %s", err)
         return False
-    for slug, name, db in rows:
+    for slug, name, db, on_bybit in rows:
         if slug not in bots or bots[slug].db != db:
-            bots[slug] = Bot(slug, name, db)
+            bots[slug] = Bot(slug, name, db, on_bybit)
         bots[slug].name = name
     for slug in set(bots) - {r[0] for r in rows}:
         del bots[slug]            # disabled or removed: no longer watched (its Freqtrade blocks itself)

@@ -6,3 +6,5 @@ backup/
 __pycache__/
 *.pyc
 freqtrade/user_data/backtest_results/
+# written by bin/bybit, with the Bybit key
+freqtrade/user_data/bots/*-bybit/secrets.json

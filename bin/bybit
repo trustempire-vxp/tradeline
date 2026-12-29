@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+# Trades a strategy on your own Bybit account, next to its simulation. Off until you switch it on, per strategy.
+# <strategy> is nnfx, nnfx-quick, momentum or reversal. The app's signals and statistics keep coming from the simulation.
+#   bin/bybit on <strategy>                trade with Bybit demo money: asks for a demo key, checks it, starts
+#   bin/bybit on <strategy> --real-money   trade with real money: also asks for loss limits and a typed confirmation
+#   bin/bybit off <strategy>               no new trades, wait until the open ones are closed, then stop
+#   bin/bybit status                       what is on, demo or real, the balance, the open trades
+# Every strategy needs its own Bybit sub-account and key (Read-Write; Contract: Orders and Positions; never Withdrawal).
+# "on" for a strategy that is already on replaces its key, for example an expired one, and undoes an unfinished "off".
+fake_bybit="${BYBIT_FAKE_URL:-}"   # tests only; read before .env, so a line in there does nothing
+source "$(dirname "$0")/_lib.sh"
+unset BYBIT_FAKE_URL
+if [ -n "$fake_bybit" ]; then
+  export BYBIT_FAKE_URL="$fake_bybit"
+  echo "TEST: asking the fake Bybit at $fake_bybit, not Bybit." >&2
+fi
+
+usage() { sed -n '2,10p' "$0"; exit 1; }
+stop() { echo "$*" >&2; exit 1; }
+helper() { python3 bin/_bybit.py "$@"; }
+
+# Runs SQL in the `trading` database: sql "<statements>" [psql options]. Values go in as psql variables (-v bot=...).
+sql() { local q="$1"; shift; psql_trading -XqAt "$@" <<<"$q"; }
+# The same in the strategy's Bybit database, $db. No output while that database or Freqtrade's tables aren't there yet.
+# Use it as x=$(bot_sql ...): a question that fails then stops the script. No answer must never look like "no trades".
+bot_sql() {
+  local found
+  found=$(sql "select 1 from pg_database where datname = :'db'" -v db="$db") || return 1
+  [ -n "$found" ] || return 0
+  docker compose exec -T postgres psql -U postgres -d "$db" -v ON_ERROR_STOP=1 -XqAt <<<"
+select to_regclass('public.trades') is not null as made \\gset
+\\if :made
+$1;
+\\endif"
+}
+open_trades() {   # one per line: id|coin|side
+  bot_sql "select id, split_part(pair, '/', 1), case when is_short then 'short' else 'long' end from trades
+           where is_open order by id"
+}
+
+one_line() { tr '|' ' ' <<<"$1" | paste -sd, - | sed 's/,/, /g'; }
+
+# Nothing before migration 009, which adds the column.
+known_strategies() { sql "select string_agg(to_jsonb(b) ->> 'trades_for', ' ' order by sort) from control.bots b"; }
+# Sets the names that belong to <strategy>, or stops when there is no such strategy.
+strategy_arg() {
+  local known row
+  known=$(known_strategies)
+  [ -n "$known" ] || stop "The database doesn't know this option yet. Run bin/migrate first."
+  [ -n "${1:-}" ] || { echo "Name the strategy: $known" >&2; usage; }
+  strategy="$1" bot="$1-bybit" service="freqtrade-$1-bybit"
+  row=$(sql "select enabled, live, freqtrade_db from control.bots where trades_for = :'strategy'" -v strategy="$strategy")
+  [ -n "$row" ] || stop "Unknown strategy: $strategy. Use one of: $known"
+  real_flag="BYBIT_REAL_$(tr 'a-z-' 'A-Z_' <<<"$strategy")"
+  IFS='|' read -r enabled live db <<<"$row"
+}
+
+container() { docker ps -q --filter "label=com.docker.compose.service=$service" "$@"; }
+running() { [ -n "$(container --filter status=running)" ]; }
+# Leftovers of a command that was killed halfway count as well.
+is_off() { [ "$enabled" = f ] && ! in_profiles && [ -z "$(container -a)" ]; }
+start() {
+  docker compose --profile "$bot" up -d --build --no-deps --force-recreate --wait --wait-timeout 300 "$service" && return
+  echo "Its Freqtrade doesn't run. The end of its log:" >&2
+  docker compose --profile "$bot" logs --no-log-prefix --tail 15 "$service" >&2 || true
+  return 1
+}
+
+# Lines in .env. Compose reads this shell's variables before .env, so they change here too.
+set_env() { helper env "$1" "$2" && export "$1=$2"; }
+in_profiles() { case ",${COMPOSE_PROFILES:-}," in *",$bot,"*) ;; *) return 1 ;; esac; }
+set_profile() {
+  local others
+  others=$(tr ',' '\n' <<<"${COMPOSE_PROFILES:-}" | grep -vx -e "$bot" -e '' | paste -sd, - || true)
+  if [ "$1" = on ]; then others="${others:+$others,}$bot"; fi
+  set_env COMPOSE_PROFILES "$others"
+}
+
+ask_key() {
+  echo "Paste the API key and secret of this strategy's own Bybit $1 account. You won't see them."
+  read -rsp "API key: " key && echo && read -rsp "API secret: " secret && echo || stop "Cancelled. Nothing changed."
+}
+with_key() { printf '%s\n%s\n' "$key" "$secret" | helper "$@"; }   # printf is part of bash: not in the process list
+
+ask_percent() {   # ask_percent <question> <highest>
+  local n
+  while :; do
+    read -rp "$1 (percent, 1 to $2): " n || stop "Cancelled. Nothing changed."
+    if [[ "$n" =~ ^[0-9]{1,2}(\.[0-9])?$ ]] && awk "BEGIN { exit !($n >= 1 && $n <= $2) }"; then percent="$n"; return; fi
+    echo "A number from 1 to $2, please."
+  done
+}
+
+# Everything back to off. One && chain, because `set -e` doesn't stop a function that is called in an `if`.
+clear_up() {
+  docker compose --profile "$bot" rm -sf "$service" &&
+  set_profile off &&
+  set_env "$real_flag" "" &&
+  # Without its control.bot_state row the bot can't open trades, whatever else runs.
+  sql "begin;
+       update control.bots set enabled = false, live = false where slug = :'bot';
+       delete from control.bot_state where bot = :'bot';
+       delete from control.trips where bot = :'bot' and rule not in ('manual', 'bybit_off');
+       with d as (delete from control.trips where bot = :'bot' and rule = 'bybit_off' returning bot, rule)
+       insert into control.kill_switch_log (bot, action, rule, reason) select bot, 'clear', rule, 'switched off' from d;
+       commit;" -v bot="$bot" &&
+  helper forget "$bot"
+}
+
+# Ctrl-C, a kill and a lost connection all end in the EXIT trap. Without a terminal, output must not fail.
+on_exit() {
+  trap "$1" EXIT
+  trap 'exit 1' INT TERM
+  trap 'exec >/dev/null 2>&1; exit 1' HUP
+}
+
+undo() {   # the EXIT trap while switching on
+  trap - EXIT; trap '' INT TERM HUP
+  set +e
+  echo "Switching on failed. Undoing it." >&2
+  if clear_up; then echo "$strategy is off on Bybit. No order was placed." >&2
+  else echo "Not everything could be undone. No order was placed. Run: bin/bybit off $strategy" >&2; fi
+  exit 1
+}
+
+switch_on() {
+  local mode=demo account uid balance daily drawdown history open profit capital sure
+  case "${2:-}" in "") ;; --real-money) mode=real ;; *) usage ;; esac
+  [ $# -le 2 ] || usage
+  strategy_arg "${1:-}"
+  if [ "$enabled" = t ]; then
+    replace_key "$mode"
+    return
+  fi
+
+  ask_key "$mode"
+  account=$(with_key check "$mode" "$bot") || stop "Nothing was switched on."
+  read -r uid balance <<<"$account"
+  echo "The key is fine. Balance: $balance USDT ($mode)."
+
+  # Real trades have a database of their own, so demo trades never mix with them. Both are kept when you switch off.
+  db="freqtrade_${strategy//-/_}_bybit"
+  if [ "$mode" = real ]; then db="${db}_real"; fi
+  history=$(bot_sql "select count(*) filter (where is_open), coalesce(sum(close_profit_abs) filter (where not is_open), 0)
+                     from trades")
+  IFS='|' read -r open profit <<<"${history:-0|0}"
+  [ "$open" = 0 ] || stop "The database $db still has $open open trades that aren't on Bybit. Nothing was switched on."
+  # The watchdog adds the profit of the closed trades itself, so the account at the start is the balance without it.
+  capital=$(awk "BEGIN { printf \"%.2f\", $balance - ($profit) }")
+  awk "BEGIN { exit !($capital > 0) }" || stop "The closed trades in $db made $profit USDT, more than the account holds.
+Its loss limits can't work like that. Transfer more USDT first. Nothing was switched on."
+
+  if [ "$mode" = real ]; then
+    echo
+    echo "REAL MONEY. $strategy will place orders with the $balance USDT in this account, and you can lose all of it."
+    echo "The Terms on the website must no longer say that no real trades are placed."
+    ask_percent "Stop new trades after losing this much in one day" 10; daily="$percent"
+    ask_percent "Stop new trades after falling this much from the highest balance" 25; drawdown="$percent"
+    read -rp "To start, type: trade $strategy with real money: " sure || true
+    [ "$sure" = "trade $strategy with real money" ] || stop "That isn't the sentence. Nothing was switched on."
+  else   # demo: the limits of the simulation
+    history=$(sql "select daily_loss_pct, max_drawdown_pct from control.bot_state where bot = :'bot'" -v bot="$strategy")
+    IFS='|' read -r daily drawdown <<<"$history"
+  fi
+
+  # From here on, whatever goes wrong ends in undo(). The kill switch is on and the watchdog doesn't look at the bot
+  # until the last step, so it can't open a trade before everything works.
+  on_exit undo
+  sql "begin;
+       update control.bots set freqtrade_db = :'db', live = (:'mode' = 'real') where slug = :'bot';
+       insert into control.bot_state (bot, reason, capital_usdt, daily_loss_pct, max_drawdown_pct)
+         values (:'bot', 'starting', :'capital', :'daily', :'drawdown')
+         on conflict (bot) do update set kill_switch = true, reason = 'starting', updated_at = now(), peak_equity = null,
+           watchdog_seen_at = null, capital_usdt = excluded.capital_usdt, daily_loss_pct = excluded.daily_loss_pct,
+           max_drawdown_pct = excluded.max_drawdown_pct;
+       delete from control.trips where bot = :'bot' and rule <> 'manual';
+       insert into control.trips (bot, rule, reason, clears_at)
+         values (:'bot', 'startup', 'switched on, waiting for the first watchdog check', now());
+       commit;" -v bot="$bot" -v db="$db" -v mode="$mode" -v capital="$capital" -v daily="$daily" -v drawdown="$drawdown"
+  docker compose exec -T postgres sh /docker-entrypoint-initdb.d/02-bots.sh </dev/null   # makes the database
+  with_key save "$mode" "$bot" "$uid"
+  if [ "$mode" = real ]; then set_env "$real_flag" yes; else set_env "$real_flag" ""; fi
+  set_profile on
+  echo "Starting its Freqtrade. This takes a few minutes."
+  start
+  sql "update control.bots set enabled = true where slug = :'bot'" -v bot="$bot"
+  trap - EXIT INT TERM HUP
+
+  echo
+  echo "$strategy now trades on Bybit with $([ "$mode" = real ] && echo "REAL money" || echo "demo money")."
+  echo "The first trade comes with the strategy's next signal. The app shows the Trades tab within a minute. Check now:"
+  after_start
+}
+
+after_start() {
+  echo "  bin/killswitch status           $bot: kill_switch must be f within a minute"
+  echo "  docker stats --no-stream        the memory: this process needs about 400 MB"
+  echo "  docker compose logs -f --tail 50 $service"
+  if [ -n "$(sql "select 1 from control.trips where bot = :'bot' and rule = 'manual'" -v bot="$bot")" ]; then
+    echo "Your manual stop is still on, so it opens no trade until you run: bin/killswitch off $bot"
+  fi
+}
+
+not_restarted() {   # the EXIT trap while its process restarts with the new key
+  trap - EXIT
+  echo "$strategy is still on, but its process may not run, and then nobody manages its open trades." >&2
+  echo "Their stop-losses are on Bybit. Check: docker compose ps $service" >&2
+  exit 1
+}
+
+# "on" for a strategy that is on: another key of the same Bybit account. Trades, limits and history stay.
+replace_key() {
+  local now=demo uid
+  if [ "$live" = t ]; then now=real; fi
+  [ "$1" = "$now" ] || stop "$strategy already trades on Bybit $now. Nothing changed. First run: bin/bybit off $strategy"
+  uid=$(helper uid "$bot")
+  [ -n "$uid" ] || stop "$strategy is on, but its key file is gone. Run: bin/bybit off $strategy"
+  echo "$strategy already trades on Bybit $now. A new key for the same account replaces the old one. Ctrl-C keeps it."
+  ask_key "$now"
+  with_key check "$now" "$bot" "$uid" >/dev/null || stop "Nothing changed: $strategy goes on with the old key."
+  with_key save "$now" "$bot" "$uid"
+  if [ "$now" = real ]; then set_env "$real_flag" yes; fi
+  set_profile on
+  on_exit not_restarted
+  start
+  trap - EXIT INT TERM HUP
+  # an "off" that didn't finish
+  sql "with d as (delete from control.trips where bot = :'bot' and rule = 'bybit_off' returning bot, rule)
+       insert into control.kill_switch_log (bot, action, rule, reason)
+         select bot, 'clear', rule, 'switched on again' from d" \
+    -v bot="$bot"
+  echo "Done: $strategy goes on with the new key."
+  after_start
+}
+
+not_finished() {   # the EXIT trap while switching off
+  trap - EXIT; trap '' INT TERM HUP
+  echo >&2
+  echo "Not finished: $strategy is still on. It opens no new trades, and its process keeps managing the open ones." >&2
+  echo "To finish, run again: bin/bybit off $strategy" >&2
+  exit 1
+}
+
+switch_off() {
+  local trades shown="" empty=0 waiting warned=no uid left sure
+  [ $# -le 1 ] || usage
+  strategy_arg "${1:-}"
+  if is_off; then echo "$strategy doesn't trade on Bybit. Nothing to do."; return; fi
+
+  on_exit not_finished
+  # Not a `manual` trip, so `bin/killswitch off all` can't take it away. The switch itself goes on at once too, without
+  # waiting for the watchdog.
+  sql "begin;
+       with t as (
+         insert into control.trips (bot, rule, reason)
+           values (:'bot', 'bybit_off', 'switching off, waiting for open trades')
+           on conflict (bot, rule) do nothing
+         returning bot, rule, reason
+       )
+       insert into control.kill_switch_log (bot, action, rule, reason) select bot, 'trip', rule, reason from t;
+       update control.bot_state set kill_switch = true, reason = 'bybit_off: switching off', updated_at = now()
+         where bot = :'bot';
+       commit;" -v bot="$bot"
+  echo "$strategy opens no new trades on Bybit. Looking for open ones (30 seconds)."
+  # Done after two looks without a trade: an order can have been on its way when the kill switch went on.
+  while :; do
+    trades=$(open_trades)
+    if [ -n "$trades" ]; then
+      empty=0
+      if [ "$trades" != "$shown" ]; then
+        shown="$trades"
+        echo "Still open: $(one_line "$trades")"
+        echo "They close by the strategy's own rules, which can take days or weeks. Wait here, or press Ctrl-C and run"
+        echo "this again later: the process keeps managing them. To close them all now, run in another terminal:"
+        echo "  docker compose exec $service freqtrade-client --config user_data/bots/$bot/secrets.json forceexit all"
+      fi
+      if [ "$warned" = no ] && ! running; then
+        warned=yes
+        echo "WARNING: its process doesn't run, so nobody manages these trades. Start it: docker compose up -d" >&2
+      fi
+    else
+      empty=$((empty + 1))
+      if [ "$empty" -ge 2 ]; then break; fi
+    fi
+    sleep 30
+    waiting=$(sql "select 1 from control.trips where bot = :'bot' and rule = 'bybit_off'" -v bot="$bot")
+    if [ -z "$waiting" ]; then trap - EXIT; stop "$strategy was switched on again in the meantime. It stays on."; fi
+  done
+
+  uid=$(helper uid "$bot")   # without a key it never traded, unless somebody removed the key
+  if [ "$enabled" = t ] || [ -n "$uid" ]; then
+    if left=$(helper left "$bot"); then
+      [ -z "$left" ] ||
+        stop "Freqtrade has no open trade, but Bybit still shows: $(one_line "$left"). Close that by hand."
+    else
+      read -rp "Then look in Bybit yourself. If it shows no open position and no open order, type yes: " sure || true
+      [ "$sure" = yes ] || exit 1
+    fi
+  fi
+  clear_up
+  trap - EXIT INT TERM HUP
+  echo "$strategy is off on Bybit. Its signals go on as before. Its closed trades stay in the database $db."
+  if [ -n "$uid" ]; then echo "Now delete its API key in Bybit: nothing here needs it any more."; fi
+}
+
+status() {
+  local mode balance trades reason strategies
+  strategies=$(known_strategies)
+  [ -n "$strategies" ] || { echo "Nothing trades on Bybit. The database needs bin/migrate for this option."; return; }
+  for strategy in $strategies; do
+    strategy_arg "$strategy"
+    if is_off; then echo "$strategy: off"; continue; fi
+    if [ "$enabled" = f ]; then echo "$strategy: off, but not cleaned up. Run: bin/bybit off $strategy"; continue; fi
+    mode="demo money"
+    if [ "$live" = t ]; then mode="REAL MONEY"; fi
+    if balance=$(helper balance "$bot"); then balance="$balance USDT"; else balance="balance unknown"; fi
+    trades=$(open_trades)
+    echo "$strategy: on, $mode, $balance, open trades: $([ -n "$trades" ] && one_line "$trades" || echo none)"
+    running || echo "  WARNING: its process doesn't run. Start it: docker compose up -d"
+    reason=$(sql "select reason from control.bot_state where bot = :'bot' and kill_switch" -v bot="$bot")
+    [ -z "$reason" ] || echo "  It opens no new trades now: $reason"
+  done
+}
+
+case "${1:-}" in
+  on) shift; switch_on "$@" ;;
+  off) shift; switch_off "$@" ;;
+  status) status ;;
+  *) usage ;;
+esac
