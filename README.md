@@ -1,8 +1,8 @@
 # Tradeline
 
-Freqtrade bots for Bybit USDT perpetuals on a Hetzner CAX21 (ARM64, 8 GB), each with its own strategy,
-database and automatic kill switch, plus a multi-source news collector, a veto-only AI analyst (Claude), and
-n8n for reports.
+Freqtrade bots that simulate trades (dry run) on Bybit's public USDT perpetual prices, without a Bybit account or key.
+They run on a Hetzner CAX21 (ARM64, 8 GB), each with its own strategy, database and automatic kill switch, plus a
+multi-source news collector, a veto-only AI analyst (Claude), and n8n for reports.
 
 - Architecture: https://claude.ai/artifact/VgmShZAP51nHhJgMKmRSZR
 - Build checklist (follow this): https://claude.ai/artifact/FM81KuHDQwGFQ37JxFw9sz
@@ -12,7 +12,7 @@ n8n for reports.
 > against BTC. When BTC's daily SMA30 > SMA90 it buys coins ranked 1 to 5; otherwise it buys nothing (it no longer
 > shorts). A position closes when the coin drops out of the top 15, the regime flips, or its stop hits
 > (2.5x daily ATR, trailing after 3 ATR profit). Each trade risks ~1% of the account. 4h candles, 1x leverage.
-> Backtest it (below) and keep it on demo before real money. It is bot `momentum`.
+> Backtest it (below) and keep it as a simulation before real money. It is bot `momentum`.
 > Bot `nnfx` runs `TradelineNNFX.py` (No Nonsense Forex style: Kijun baseline, Aroon, DI, ADX, exit; daily
 > candles; sells 25% at +1 ATR, the rest rides the trend). It inherits all safety checks; backtest it with
 > `STRATEGY=TradelineNNFX bin/backtest`. Bot `nnfx-quick` runs `TradelineNNFXQuick.py`: the
@@ -25,13 +25,13 @@ n8n for reports.
 
 | Service | Does | Can it trade? |
 |---|---|---|
-| `freqtrade` | Bot `nnfx`: strategy, orders, stop-losses on Bybit, Telegram commands, FreqUI on 127.0.0.1:8080 | Yes |
-| `freqtrade-nnfx-quick` | Bot `nnfx-quick`, the same with `TradelineNNFXQuick`, its own Bybit sub-account and Telegram bot, FreqUI on 127.0.0.1:8084 | Yes |
-| `freqtrade-momentum` | Bot `momentum`, the same with `TradelineMomentum`, FreqUI on 127.0.0.1:8083 | Yes |
-| `freqtrade-reversal` | Bot `reversal`, the same with `TradelineReversal` and only six coins, FreqUI on 127.0.0.1:8085 | Yes |
+| `freqtrade` | Bot `nnfx`: strategy, simulated orders and stop-losses, Telegram commands, FreqUI on 127.0.0.1:8080 | Simulated |
+| `freqtrade-nnfx-quick` | Bot `nnfx-quick`, the same with `TradelineNNFXQuick`, its own Telegram bot, FreqUI on 127.0.0.1:8084 | Simulated |
+| `freqtrade-momentum` | Bot `momentum`, the same with `TradelineMomentum`, FreqUI on 127.0.0.1:8083 | Simulated |
+| `freqtrade-reversal` | Bot `reversal`, the same with `TradelineReversal` and only six coins, FreqUI on 127.0.0.1:8085 | Simulated |
 | `postgres` | Trades, kill switch, news, vetoes. Separate role per service | - |
 | `watchdog` | Trips each bot's kill switch on daily loss, drawdown, exchange errors, stale heartbeat | No |
-| `news` | RSS, Finnhub, CryptoPanic, GDELT, Bybit announcements, economic calendar; dedup, urgency, blackouts | No |
+| `news` | RSS, Finnhub, CryptoPanic, GDELT, economic calendar; dedup, urgency, blackouts | No |
 | `analyst` | Claude Haiku tags news, Claude Sonnet may write a veto (block entries 15-240 min) | No |
 | `n8n` + `runners` | Daily and weekly reports, read-only | No |
 | `api` | Read-only JSON API of trades for the app, on 127.0.0.1:8082 | No |
@@ -205,11 +205,11 @@ python3 -m venv /tmp/apivenv && /tmp/apivenv/bin/pip install -r api/requirements
 
 Each trading bot is a row in `control.bots` (slug, name, strategy, texts for the app, its Freqtrade database,
 `live`, `public`, `enabled`, `sort`) and a Freqtrade service in `compose.yaml`. Four run today,
-all with demo money:
+all as simulations (`dry_run: true`): public Bybit prices, no account, no API key.
 
 | Slug | Strategy | Database | Service | FreqUI | Config |
 |---|---|---|---|---|---|
-| `nnfx` | `TradelineNNFX` | `freqtrade` | `freqtrade` | 127.0.0.1:8080 | `config.json` + `secrets.json` |
+| `nnfx` | `TradelineNNFX` | `freqtrade` | `freqtrade` | 127.0.0.1:8080 | `config.json` + `secrets.json` + `bots/nnfx/config.json` (last, so it keeps `nnfx` a simulation) |
 | `nnfx-quick` | `TradelineNNFXQuick` | `freqtrade_nnfx_quick` | `freqtrade-nnfx-quick` | 127.0.0.1:8084 | `config.json` + `bots/nnfx-quick/config.json` + `bots/nnfx-quick/secrets.json` |
 | `momentum` | `TradelineMomentum` | `freqtrade_momentum` | `freqtrade-momentum` | 127.0.0.1:8083 | `config.json` + `bots/momentum/config.json` + `bots/momentum/secrets.json` |
 | `reversal` | `TradelineReversal` | `freqtrade_reversal` | `freqtrade-reversal` | 127.0.0.1:8085 | `config.json` + `bots/reversal/config.json` (its six coins) + `bots/reversal/secrets.json` |
@@ -237,7 +237,7 @@ period, so show them (`public = true`) only once their closed demo trades make a
 trades, some of them while Bitcoin was rising, with 60% winners. `reversal` makes only one or two trades a month, so it
 needs much longer. That is a minimum, not proof.
 
-Every bot has its own Bybit sub-account, Telegram bot, kill switch (`TRADELINE_BOT` in its service tells the
+Every bot has its own Telegram bot, kill switch (`TRADELINE_BOT` in its service tells the
 strategy which one) and log file (`freqtrade/user_data/logs/freqtrade-<slug>.log`). AI vetoes and news
 blackouts apply to all bots. Each Freqtrade gets 700 MB (`FT_MEM_LIMIT` in `.env`). With four bots the
 compose limits add up to 5,396 MB, which needs a server with 8 GB. Check `docker stats --no-stream`, `free -m` and
@@ -259,16 +259,15 @@ Set `live = true` only when that bot trades real money (`dry_run: false`): the a
 `public = false` hides a bot from the app. `enabled = false` stops the watchdog watching it (for a bot you
 retire: stop its service too; its entries stay blocked).
 
-To give `nnfx-quick` its own keys (the same for `momentum` and `reversal`, in their own folders): create a Bybit
-sub-account and API key, and another Telegram bot with @BotFather (two Freqtrades can't share one token). Put them
-in `freqtrade/user_data/bots/nnfx-quick/secrets.json`, set `telegram.enabled` to `true` there, and for Bybit demo trading `dry_run` to `false` and `demo_trading` to
-`true` (like `nnfx`; Freqtrade refuses `demo_trading` in a dry run), then
-`docker compose restart freqtrade-nnfx-quick`. Until then it runs as a dry run with Telegram off.
+To give `nnfx-quick` its own Telegram bot (the same for `momentum` and `reversal`, in their own folders): create one
+with @BotFather (two Freqtrades can't share one token). Put its token, your chat id and your user id in
+`freqtrade/user_data/bots/nnfx-quick/secrets.json`, set `telegram.enabled` to `true` there, then
+`docker compose restart freqtrade-nnfx-quick`. Until then it runs with Telegram off.
 
 To add another bot: its strategy (`freqtrade/user_data/strategies/README.md`), a migration that inserts its
 `control.bots` row, a `freqtrade-<slug>` service in `compose.yaml` (copy `freqtrade-nnfx-quick`: new strategy, database,
 log file, port, `TRADELINE_BOT`), and `freqtrade/user_data/bots/<slug>/config.json` + `secrets.json`. On the server:
-`git pull`, `bin/gen-secrets`, `bin/migrate` (creates the database and the kill-switch row), fill in the secrets,
+`git pull`, `bin/gen-secrets`, `bin/migrate` (creates the database and the kill-switch row), fill in its Telegram token,
 `docker compose up -d --build`.
 
 Moving an existing server to two bots (once): `git pull`, `bin/gen-secrets` (protects and fills the new
@@ -276,6 +275,79 @@ secrets file), then `bin/migrate && docker compose up -d --build` in one go. Bet
 old Freqtrade and watchdog can't read the new kill-switch tables; both fail closed (no new entries, no
 Healthchecks ping) for that minute. Re-import `n8n/daily-report.json` in n8n afterwards: the old report
 query expects a single kill-switch row.
+
+### Moving `nnfx` from Bybit demo to a simulation (once)
+
+`nnfx` was the only bot that traded on Bybit (demo money). `freqtrade/user_data/bots/nnfx/config.json` makes it a
+simulation like the others. Its closed trades stay as history, and Freqtrade adds their profit to the 50,000 USDT it
+starts with. Do this in order, on the server:
+
+1. Merge the pull request, but don't run `git pull` yet.
+2. Stop new trades. The watchdog needs up to 30 seconds, so the command waits. Then `nnfx` must show `kill_switch` = `t`:
+
+   ```bash
+   bin/killswitch on nnfx "move to simulation" && sleep 40 && bin/killswitch status
+   ```
+3. Close its open trades: send `/forceexit all` to the `nnfx` Telegram bot. The app shows them as closed that day.
+4. Check that nothing is left. **Don't continue before all three are true**, because the simulation can't manage trades
+   on Bybit:
+   - `/status` in Telegram answers "no active trade"
+   - Bybit demo trading shows no position, no stop order and no unfilled order (close or cancel what is left there by hand)
+   - this shows 0 rows:
+
+   ```bash
+   docker compose exec postgres psql -U postgres -d freqtrade -c "select id, pair, open_date from trades where is_open"
+   ```
+5. Update:
+
+   ```bash
+   git pull && docker compose up -d --build
+   ```
+6. Check the switch. The log must say "Instance is running with dry_run enabled" (if nothing shows, wait a minute and
+   run it again), and `nnfx` must show 50000 as `capital_usdt`:
+
+   ```bash
+   docker compose logs freqtrade 2>&1 | grep "dry_run enabled" && bin/killswitch status
+   ```
+
+   If `capital_usdt` is another number, correct it, or the kill switch measures losses against the wrong account size:
+
+   ```bash
+   docker compose exec postgres psql -U postgres -d trading -c "update control.bot_state set capital_usdt = 50000 where bot = 'nnfx'"
+   ```
+
+   If the old number was higher than 50000, also run `bin/killswitch reset nnfx`. Otherwise the old peak counts as a loss
+   and blocks new trades.
+7. Allow new trades. Then delete the API key in Bybit and empty `key` and `secret` (`""`) in `secrets.json`. Leave the
+   rest of that file as it is: it holds the Telegram token. The last command prints "ok" when the file is still valid:
+
+   ```bash
+   bin/killswitch off nnfx
+   nano freqtrade/user_data/secrets.json
+   python3 -m json.tool freqtrade/user_data/secrets.json > /dev/null && echo ok
+   ```
+
+Closing five or more trades at once can start the `MaxDrawdown` pause, so `nnfx` may open nothing for up to 24 hours.
+
+### Trading on Bybit again (later)
+
+The trading code is still there, and so is its guard against real money (`TradelineBase.py`). To put `nnfx` back on Bybit
+demo:
+
+1. Run `bin/killswitch on nnfx "back to Bybit"`, then close its simulated trades with `/forceexit all`. They don't exist
+   on Bybit.
+2. Create an API key in Bybit demo trading and put `key` and `secret` in `freqtrade/user_data/secrets.json` on the server.
+   Never put them in `bots/nnfx/config.json`: that file is in git. `secrets.json` already has `dry_run: false` and
+   `demo_trading: true`.
+3. Remove the line `--config user_data/bots/nnfx/config.json` from `compose.yaml`, then `docker compose up -d` on the
+   server.
+4. Set `capital_usdt` (the command is in step 6 above) to the balance of the Bybit account minus the profit of all closed
+   `nnfx` trades, because the watchdog adds that profit itself. Then run `bin/killswitch reset nnfx`, so the old peak
+   doesn't count as a loss, and `bin/killswitch off nnfx`.
+
+Bybit then holds the stops again. The other bots work the same way with their own `secrets.json`: a Bybit sub-account and
+key for each, `dry_run` set to `false` and `demo_trading` to `true`. Real money also needs `demo_trading: false` and
+`TRADELINE_ALLOW_REAL_MONEY: "yes"` under `environment` in the bot's service.
 
 ## Safety model
 
@@ -287,7 +359,9 @@ Freqtrade checks, before every entry, in `confirm_trade_entry` (fails closed if 
 
 Plus the price guard (a 15% range in 5 one-minute candles blocks entries for 30 minutes: on every coin when
 it's BTC or ETH, with a Telegram message; only on that coin otherwise, logged) and Freqtrade
-protections (cooldown, stoploss guard, max drawdown). Open trades always keep their stop-loss on Bybit.
+protections (cooldown, stoploss guard, max drawdown). A tripped kill switch doesn't touch open trades: they keep their
+stop-loss. The stops are simulated, so they work only while that bot's Freqtrade runs. If the price passes a stop while it
+is down, the trade stays open until Freqtrade runs again.
 
 Kill switch limits live in `control.bot_state`, one row per bot (defaults: 5% daily loss, 10% drawdown, 5 errors
 in 10 minutes; `capital_usdt` from `CAPITAL_USDT` in `.env` when the bot was added). `nnfx`, `nnfx-quick` and `momentum` have a
@@ -340,8 +414,8 @@ Follow the build checklist. In short:
 ```bash
 bin/gen-secrets                       # run FIRST: protects your keys from git, generates passwords
 nano .env                             # fill the FILL keys
-nano freqtrade/user_data/secrets.json # nnfx: Bybit key/secret, Telegram token, chat id, your user id
-nano freqtrade/user_data/bots/nnfx-quick/secrets.json # nnfx-quick: its own sub-account key and Telegram bot
+nano freqtrade/user_data/secrets.json # nnfx: Telegram token, chat id, your user id (no Bybit key)
+nano freqtrade/user_data/bots/nnfx-quick/secrets.json # nnfx-quick: the same, with its own Telegram bot
                                       # the same for bots/momentum and bots/reversal
 docker compose up -d --build
 bin/backup-init && bin/backup && bin/install-cron

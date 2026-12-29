@@ -18,7 +18,7 @@ all coins fall together.
 
 Rebalance check once a day (last 4h candle before 00:00 UTC). Expect a few trades a week,
 held days to weeks. Each position risks ~1% of the account at its stop (2.5x daily ATR);
-the stop trails at 3 ATR once the trade is 3 ATR in profit. Leverage 1x, stop held on Bybit.
+the stop trails at 3 ATR once the trade is 3 ATR in profit. Leverage 1x.
 
 Safety checks, protections, leverage and position size come from TradelineBase.
 """
@@ -38,7 +38,7 @@ BTC = "BTC/USDT:USDT"
 class TradelineMomentum(TradelineBase):
     timeframe = "4h"
     startup_candle_count = 300        # 4h: 50 days (30-day score + EMA150 warm-up); BTC 1d: 300 days
-    stoploss = -0.20                  # hard cap, placed on Bybit; tightened by custom_stoploss
+    stoploss = -0.20                  # hard cap; tightened by custom_stoploss
 
     # --- strategy settings (chosen up front, not fitted) ---
     TOP_N = 5                         # enter: rank 1..TOP_N

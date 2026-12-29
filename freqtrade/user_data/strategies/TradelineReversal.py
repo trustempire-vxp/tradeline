@@ -14,7 +14,7 @@ bot's pair list says.
 Exits, whichever comes first:
   - target:     a 4h candle closes at or above the 20-day average (the average moves, so this can be a
                 small loss)
-  - stop:       2 daily ATRs from entry (never wider than the 20% hard cap), held on Bybit, never moved
+  - stop:       2 daily ATRs from entry (never wider than the 20% hard cap), never moved
   - time_limit: 10 days after entry, so a failed reversal doesn't linger
 
 Each position risks ~1% of the account at its stop. It never adds to a position. Expect one or two trades a
@@ -41,7 +41,7 @@ from TradelineBase import TradelineBase
 class TradelineReversal(TradelineBase):
     timeframe = "4h"
     startup_candle_count = 560        # 93 days: the 90-day average plus the one-day look-back
-    stoploss = -0.20                  # hard cap, placed on Bybit; tightened by custom_stoploss
+    stoploss = -0.20                  # hard cap; tightened by custom_stoploss
 
     SHORTS = False                    # switched off after the backtests; True also sells rallies in a downtrend
 

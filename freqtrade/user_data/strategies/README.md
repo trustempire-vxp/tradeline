@@ -26,8 +26,8 @@ subfolder can't import `TradelineBase`. Don't rename a class that has run: its n
 
 1. The file is named after its class, and the class extends `TradelineBase`, directly or through one shared `*Base`
    class.
-2. It sets `timeframe`, `startup_candle_count`, `stoploss` (the hard cap, held on Bybit) and `STOP_ATR` (the initial
-   stop in daily ATRs).
+2. It sets `timeframe`, `startup_candle_count`, `stoploss` (the hard cap) and `STOP_ATR` (the initial stop in
+   daily ATRs).
 3. `populate_indicators` adds `atr_d`, the daily ATR in price units. Position size and stops read it. If it or
    `STOP_ATR` is missing, Freqtrade only logs an error and trades its default stake (the account divided by
    `max_open_trades`), so the trade no longer risks 1%.

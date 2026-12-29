@@ -217,7 +217,8 @@ def loop_once(bot: Bot) -> bool:
     known = bot.known
     for rule, text in trips.items():
         if rule not in known:
-            tg.send(f"{bot.name}: kill switch ON: {text}. No new entries; open trades keep their Bybit stops.")
+            tg.send(f"{bot.name}: kill switch ON: {text}. No new entries; "
+                    "open trades keep their stops while Freqtrade runs.")
     for rule in known:
         if rule not in trips:
             tg.send(f"{bot.name}: kill switch rule cleared: {rule}." + ("" if trips else " Trading resumes."))

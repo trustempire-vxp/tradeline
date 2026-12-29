@@ -42,7 +42,8 @@ sources:
       url: "https://cointelegraph.com/rss" }
   - { name: decrypt,       type: rss,     category: crypto,      weight: 0.8, interval: 120,
       url: "https://decrypt.co/feed" }
-  - { name: bybit_announcements, type: bybit, category: crypto,  weight: 1.5, interval: 300 }
+  # Bybit's own announcements are off: the bots only simulate trades and have no account there.
+  # - { name: bybit_announcements, type: bybit, category: crypto,  weight: 1.5, interval: 300 }
 
   # ---------- economic calendar ----------
   - { name: financecalendar, type: calendar, category: economy,  weight: 1.5, interval: 3600,
