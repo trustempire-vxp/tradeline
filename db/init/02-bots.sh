@@ -1,7 +1,8 @@
 #!/bin/sh
 # Sets up every bot in control.bots that isn't set up yet. Safe to run again.
 #   - its Freqtrade database (owner freqtrade), readable by watchdog (P&L) and reporter (API)
-#   - its kill-switch row in control.bot_state, ON with a startup trip until the watchdog's first healthy run
+#   - its kill-switch row in control.bot_state, ON with a startup trip until the watchdog's first healthy run. A row that
+#     is not enabled gets none: a bot without this row can't open trades, and an unused bot shows up in no report
 # Runs inside the postgres container: on a fresh volume right after 01-init.sh (the image runs
 # /docker-entrypoint-initdb.d/*.sh in name order), and from bin/migrate on an existing server.
 set -eu
@@ -28,7 +29,7 @@ q -d trading -v capital="${CAPITAL_USDT:-1000}" <<'SQL'
 WITH new AS (
   INSERT INTO control.bot_state (bot, capital_usdt)
   SELECT b.slug, :'capital'::numeric FROM control.bots b
-  WHERE NOT EXISTS (SELECT 1 FROM control.bot_state s WHERE s.bot = b.slug)
+  WHERE b.enabled AND NOT EXISTS (SELECT 1 FROM control.bot_state s WHERE s.bot = b.slug)
   RETURNING bot
 )
 INSERT INTO control.trips (bot, rule, reason, clears_at)

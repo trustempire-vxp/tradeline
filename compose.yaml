@@ -1,5 +1,5 @@
 # Tradeline stack for a Hetzner CAX21 (ARM64, 8 GB). With four bots at 700 MB per Freqtrade the limits add up to
-# 5,396 MB, so it doesn't fit on a CAX11 (4 GB).
+# 5,396 MB, so it doesn't fit on a CAX11 (4 GB). A strategy that also trades on Bybit (bin/bybit) adds 700 MB.
 # cloudflared runs on the HOST as a systemd service (see build checklist, Phase 4),
 # so nothing here publishes a port except on 127.0.0.1 for the tunnel.
 
@@ -52,7 +52,8 @@ services:
 
   # One Freqtrade per bot in control.bots (db/init/migrations). Each has its own database, config overlay,
   # secrets (its own Telegram bot), log file and FreqUI port, and obeys its own kill switch (TRADELINE_BOT = its
-  # slug). 700 MB each (FT_MEM_LIMIT in .env). All are simulations (dry run) on Bybit's public prices, without a key.
+  # slug). 700 MB each (FT_MEM_LIMIT in .env). These four are simulations (dry run) on Bybit's public prices, without a
+  # key; the four after them are the option to trade on Bybit.
   # Bot nnfx: the original service (database `freqtrade`, the main secrets.json, FreqUI on 8080). Its
   # bots/nnfx/config.json must come after secrets.json: it switches off the Bybit demo trading that is on there.
   freqtrade:
@@ -122,6 +123,88 @@ services:
       --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade_reversal
     ports:
       - "127.0.0.1:8085:8080"   # its FreqUI / REST API, reached only through the tunnel
+
+  # The Bybit option, switched off: a second Freqtrade per strategy that places its trades on the owner's Bybit account
+  # (demo money, or real money). Same strategy and settings as the simulation (it loads the simulation's config.json too),
+  # own database, log file, kill switch and FreqUI port. Each sits behind a profile, so `docker compose up` leaves it out.
+  # Only `bin/bybit` switches one on: it writes the secrets.json with the key (not in git) and two lines in .env,
+  # COMPOSE_PROFILES (so the service comes back after `up` and a reboot) and, for real money, BYBIT_REAL_<STRATEGY>=yes.
+  # That line lets the strategy's real-money guard pass and picks the separate database for real trades.
+  freqtrade-nnfx-bybit:
+    <<: *freqtrade
+    profiles: [nnfx-bybit]
+    environment:
+      PG_GUARD_DSN: postgresql://guard:${PG_GUARD_PASSWORD}@postgres:5432/trading
+      TRADELINE_BOT: nnfx-bybit
+      TRADELINE_ALLOW_REAL_MONEY: ${BYBIT_REAL_NNFX:-}
+    command: >
+      trade
+      --config user_data/config.json
+      --config user_data/bots/nnfx/config.json
+      --config user_data/bots/nnfx-bybit/config.json
+      --config user_data/bots/nnfx-bybit/secrets.json
+      --strategy TradelineNNFX
+      --logfile user_data/logs/freqtrade-nnfx-bybit.log
+      --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade_nnfx_bybit${BYBIT_REAL_NNFX:+_real}
+    ports:
+      - "127.0.0.1:8086:8080"   # its FreqUI / REST API, reached only through the tunnel
+
+  freqtrade-nnfx-quick-bybit:
+    <<: *freqtrade
+    profiles: [nnfx-quick-bybit]
+    environment:
+      PG_GUARD_DSN: postgresql://guard:${PG_GUARD_PASSWORD}@postgres:5432/trading
+      TRADELINE_BOT: nnfx-quick-bybit
+      TRADELINE_ALLOW_REAL_MONEY: ${BYBIT_REAL_NNFX_QUICK:-}
+    command: >
+      trade
+      --config user_data/config.json
+      --config user_data/bots/nnfx-quick/config.json
+      --config user_data/bots/nnfx-quick-bybit/config.json
+      --config user_data/bots/nnfx-quick-bybit/secrets.json
+      --strategy TradelineNNFXQuick
+      --logfile user_data/logs/freqtrade-nnfx-quick-bybit.log
+      --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade_nnfx_quick_bybit${BYBIT_REAL_NNFX_QUICK:+_real}
+    ports:
+      - "127.0.0.1:8087:8080"   # its FreqUI / REST API, reached only through the tunnel
+
+  freqtrade-momentum-bybit:
+    <<: *freqtrade
+    profiles: [momentum-bybit]
+    environment:
+      PG_GUARD_DSN: postgresql://guard:${PG_GUARD_PASSWORD}@postgres:5432/trading
+      TRADELINE_BOT: momentum-bybit
+      TRADELINE_ALLOW_REAL_MONEY: ${BYBIT_REAL_MOMENTUM:-}
+    command: >
+      trade
+      --config user_data/config.json
+      --config user_data/bots/momentum/config.json
+      --config user_data/bots/momentum-bybit/config.json
+      --config user_data/bots/momentum-bybit/secrets.json
+      --strategy TradelineMomentum
+      --logfile user_data/logs/freqtrade-momentum-bybit.log
+      --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade_momentum_bybit${BYBIT_REAL_MOMENTUM:+_real}
+    ports:
+      - "127.0.0.1:8088:8080"   # its FreqUI / REST API, reached only through the tunnel
+
+  freqtrade-reversal-bybit:
+    <<: *freqtrade
+    profiles: [reversal-bybit]
+    environment:
+      PG_GUARD_DSN: postgresql://guard:${PG_GUARD_PASSWORD}@postgres:5432/trading
+      TRADELINE_BOT: reversal-bybit
+      TRADELINE_ALLOW_REAL_MONEY: ${BYBIT_REAL_REVERSAL:-}
+    command: >
+      trade
+      --config user_data/config.json
+      --config user_data/bots/reversal/config.json
+      --config user_data/bots/reversal-bybit/config.json
+      --config user_data/bots/reversal-bybit/secrets.json
+      --strategy TradelineReversal
+      --logfile user_data/logs/freqtrade-reversal-bybit.log
+      --db-url postgresql+psycopg://freqtrade:${PG_FREQTRADE_PASSWORD}@postgres:5432/freqtrade_reversal_bybit${BYBIT_REAL_REVERSAL:+_real}
+    ports:
+      - "127.0.0.1:8089:8080"   # its FreqUI / REST API, reached only through the tunnel
 
   watchdog:
     <<: *common

@@ -34,6 +34,7 @@ import app as api  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 KEY = ec.generate_private_key(ec.SECP256R1())
+REGISTRY, ORDERS_PAGE = api.registry, api.orders_page  # the real ones; the fixtures replace them
 USER = "11111111-1111-1111-1111-111111111111"
 
 
@@ -266,6 +267,8 @@ class FakeFreqtrade:
         if "from trade_custom_data" in sql:
             return Rows({"ft_trade_id": i, "cd_key": k, "cd_value": v}
                         for i, values in self.saved.items() for k, v in values.items())
+        if "from orders o join trades t" in sql:
+            return Rows([{"n": len(self.orders)}] if "count(*)" in sql else self.orders)
         if sql.startswith("select ft_trade_id"):
             return Rows(sorted(self.orders, key=lambda o: o["order_date"]))
         return Rows([{"n": len(self.trades)}] if "count(*)" in sql else self.trades)
@@ -302,7 +305,7 @@ def test_strategy_list(strategy):
     strategy.db.trades = [signal_row(1), closed_row(day(12), 5.0), closed_row(day(13), -2.0)]
     body = strategy.get("/v1/strategies", headers=auth(user_token())).json()["data"]
     assert body == [{  # no hidden strategy, and neither the exchange nor the Freqtrade class
-        "slug": "nnfx", "name": "NNFX Trend", "summary": "One line.", "description": "How.",
+        "slug": "nnfx", "name": "NNFX Trend", "trading": "off", "summary": "One line.", "description": "How.",
         "exit_note": "How it closes.", "risk_note": None, "live": False,
         "stats": {"open_signals": 1, "closed_signals": 2, "win_rate_pct": 50.0, "avg_result_pct": 1.5,
                   "first_signal_at": "2026-12-01T00:00:00Z"},
@@ -494,6 +497,231 @@ def test_statistics_without_signals_or_money():
     assert s["totals"]["best_result_pct"] is None and s["totals"]["first_signal_at"] is None
     broke = statistics([closed_row(day(15), -1000.0), closed_row(day(22), 5.0)], "week", day(29))
     assert [p["result_pct"] for p in broke["periods"][-3:]] == [-100.0, None, None]  # nothing left to divide by
+
+
+# ---------- a strategy's trades on Bybit ----------
+
+TRADES_URL, ORDERS_URL = "/v1/strategies/nnfx/trades", "/v1/strategies/nnfx/orders"
+TRADING_URLS = (TRADES_URL, f"{TRADES_URL}/summary", ORDERS_URL)
+
+
+class RowsPool:
+    """A connection pool whose connections answer every query with `execute`."""
+    def __init__(self, execute):
+        self.execute = execute
+
+    @contextmanager
+    def connection(self, timeout=None):
+        yield self
+
+
+def bot_row(slug: str, **changes) -> dict:
+    """A row of control.bots as registry() selects it."""
+    return {"slug": slug, "name": slug.upper(), "strategy": "TradelineNNFX", "summary": "One line.",
+            "description": "How.", "exit_note": None, "risk_note": None, "exchange": "bybit", "live": False,
+            "public": True, "enabled": True, "sort": 10, "freqtrade_db": f"db_{slug}", "trades_for": None, **changes}
+
+
+@pytest.fixture
+def bybit(client, monkeypatch):
+    """The client on the real registry() with `rows` as its table: two strategies, nnfx's Bybit row switched off.
+    `db` is that row's database; `simulation` the strategy's own."""
+    db, simulation = FakeFreqtrade(), FakeFreqtrade()
+    simulation.trades = [signal_row(1)]
+    row = bot_row("nnfx-bybit", public=False, enabled=False, trades_for="nnfx", freqtrade_db="freqtrade_nnfx_bybit")
+    rows = [bot_row("nnfx"), bot_row("momentum"), row]
+    monkeypatch.setattr(api, "registry", REGISTRY)
+    monkeypatch.setattr(api, "trading_pool", RowsPool(lambda sql, params=None: Rows(rows)))
+    monkeypatch.setattr(api, "REGISTRY_TTL", 0)
+    monkeypatch.setattr(api, "bot_pool", lambda name: db if name == row["freqtrade_db"] else simulation)
+    monkeypatch.setattr(api, "orders_page", ORDERS_PAGE)
+    monkeypatch.setattr(api, "read_bot_stats", lambda bot: None)
+    monkeypatch.setattr(api, "bybit_prices", lambda: {"SOLUSDT": 120.0})
+    monkeypatch.setattr(api, "starting_capital", lambda slug: 1000.0)
+    api._history.clear()
+    api._stats.clear()
+    db.trades = [signal_row(4), signal_row(5, stop_loss=91.0), closed_row(day(12), 5.0, id=6)]
+    db.orders = [exchange_order(i, i, "buy") for i in (4, 5, 6)]
+    client.db, client.row, client.rows = db, row, rows
+    client.switch = lambda live=False: row.update(enabled=True, live=live)
+    client.ask = lambda url, token=None: client.get(url, headers=auth(token or user_token()))
+    return client
+
+
+def exchange_order(i: int, trade_id: int, side: str, short: bool = False, **changes) -> dict:
+    """A row of the orders list: 10 SOL at 100, filled. Joined with its trade, as orders_page selects it."""
+    return {**order_row(trade_id, side, day(10, 8), 100.0), "id": i, "order_type": "limit", "side": side,
+            "status": "closed", "amount": 10.0, "ft_amount": 10.0, "cost": 1000.0, "pair": "SOL/USDT:USDT",
+            "is_short": short, "leverage": 1.0, **changes}
+
+
+def names_in(body) -> set[str]:
+    """Every key anywhere in a JSON answer."""
+    if isinstance(body, dict):
+        return set(body).union(*map(names_in, body.values()))
+    return set().union(*map(names_in, body)) if isinstance(body, list) else set()
+
+
+def numbers_in(body) -> list[float]:
+    if isinstance(body, (dict, list)):
+        return [n for v in (body.values() if isinstance(body, dict) else body) for n in numbers_in(v)]
+    return [body] if isinstance(body, (int, float)) and not isinstance(body, bool) else []
+
+
+def test_trading_is_off_by_default(bybit):
+    listed = bybit.ask("/v1/strategies").json()["data"]
+    assert [(s["slug"], s["trading"]) for s in listed] == [("nnfx", "off"), ("momentum", "off")]
+    bybit.entitlements[USER] = frozenset({"nnfx"})
+    for url in (*TRADING_URLS, f"{TRADES_URL}?side=long", "/v1/strategies/momentum/trades"):
+        for token in (user_token(), SERVICE_TOKEN):
+            r = bybit.ask(url, token)
+            assert (r.status_code, r.json()["detail"]) == (404, "trading_off"), url
+    assert bybit.ask("/v1/strategies/nope/trades").json()["detail"] == "bot not found"
+    assert bybit.get(TRADES_URL).status_code == 401
+    assert bybit.db.sql == []
+
+
+def test_trading_is_demo_or_real(bybit):
+    for live, name in ((False, "demo"), (True, "real")):
+        bybit.switch(live)
+        assert [s["trading"] for s in bybit.ask("/v1/strategies").json()["data"]] == [name, "off"]
+        assert all(bybit.ask(url).status_code == 200 for url in TRADING_URLS)
+
+
+def test_before_migration_009_trading_is_off(bybit):
+    """The column is read through the row's JSON, so it is null instead of an error while it is missing."""
+    assert "to_jsonb(b) ->> 'trades_for'" in api.BOT_COLUMNS
+    del bybit.rows[-1]
+    assert [s["trading"] for s in bybit.ask("/v1/strategies").json()["data"]] == ["off", "off"]
+    assert bybit.ask(TRADES_URL).json()["detail"] == "trading_off"
+
+
+def test_the_bybit_row_is_never_a_bot_of_its_own(bybit):
+    bybit.switch()
+    bybit.row["public"] = True  # the database refuses this; the API doesn't show it either way
+    bybit.entitlements[USER] = frozenset({"nnfx"})
+    for url in ("/v1/bots", "/v1/strategies"):
+        assert [b["slug"] for b in bybit.ask(url).json()["data"]] == ["nnfx", "momentum"]
+    assert [b["slug"] for b in bybit.ask("/v1/me").json()["data"]["subscriptions"]] == ["nnfx"]
+    for path in ("bots/nnfx-bybit/trades", "bots/nnfx-bybit/trades/5", "bots/nnfx-bybit/trades/summary",
+                 "bots/nnfx-bybit/orders", "strategies/nnfx-bybit/signals", "strategies/nnfx-bybit/statistics",
+                 "strategies/nnfx-bybit/trades"):
+        for token in (user_token(), SERVICE_TOKEN):
+            r = bybit.ask(f"/v1/{path}", token)
+            assert (r.status_code, r.json()["detail"]) == (404, "bot not found"), path
+
+
+def test_a_subscription_to_the_bybit_row_is_not_saved(client, monkeypatch):
+    saved = []
+    monkeypatch.setattr(api, "billing_pool", RowsPool(lambda sql, params: saved.append(params) or Rows([{"n": 1}])))
+    api.save_paid_bots(USER, {"nnfx-bybit": None, "nnfx": None})
+    assert saved == [["nnfx-bybit"], ["nnfx"], [USER, "nnfx", None], [USER, ["nnfx-bybit", "nnfx"]]]
+
+
+def test_trades_look_like_signals(bybit):
+    bybit.switch()
+    rows = bybit.ask(TRADES_URL).json()["data"]
+    assert [t["id"] for t in rows if not t["locked"]] == [5]
+    assert rows[0] == {**dict.fromkeys(rows[1]), "id": 4, "locked": True, "status": "open",
+                       "opened_at": "2026-12-10T08:00:00Z", "updates": []}
+    assert rows[1]["stop_loss"] == 91.0 and rows[1]["result_pct"] == 20.0 and rows[1]["updates"][0]["type"] == "opened"
+    assert set(rows[1]) == set(bybit.ask(SIGNALS_URL, SERVICE_TOKEN).json()["data"][0])
+    bybit.entitlements[USER] = frozenset({"momentum"})  # another strategy's subscription doesn't count
+    assert any(t["locked"] for t in bybit.ask(TRADES_URL).json()["data"])
+    bybit.entitlements[USER] = frozenset({"nnfx"})
+    assert not any(t["locked"] for t in bybit.ask(TRADES_URL).json()["data"])
+
+
+def test_trades_summary_is_the_same_for_everyone(bybit):
+    bybit.switch()
+    free = bybit.ask(f"{TRADES_URL}/summary").json()
+    assert free == {"data": {"open": 2, "closed": 1, "wins": 1, "losses": 0, "win_rate_pct": 100.0, "avg_result_pct": 5.0,
+                             "best_result_pct": 5.0, "worst_result_pct": 5.0, "first_trade_at": "2026-12-01T00:00:00Z"}}
+    assert free == bybit.ask(f"{TRADES_URL}/summary", SERVICE_TOKEN).json()
+    # Real trades are in another database: the demo numbers must not be shown for them from the cache.
+    bybit.db.trades = []
+    bybit.row["freqtrade_db"] = "freqtrade_nnfx_bybit_real"
+    bybit.switch(live=True)
+    assert bybit.ask(f"{TRADES_URL}/summary").json()["data"]["closed"] == 0
+
+
+def test_signals_and_statistics_stay_the_simulations(bybit):
+    urls = (SIGNALS_URL, STATISTICS_URL, "/v1/bots/nnfx/trades/summary")
+    before = [bybit.ask(url, SERVICE_TOKEN).json() for url in urls]
+    stats = bybit.ask("/v1/strategies").json()["data"][0]["stats"]
+    bybit.switch()
+    assert bybit.ask(f"{TRADES_URL}/summary").json()["data"]["closed"] == 1
+    assert [bybit.ask(url, SERVICE_TOKEN).json() for url in urls] == before
+    assert bybit.ask("/v1/strategies").json()["data"][0]["stats"] == stats
+
+
+def test_strategy_orders(bybit):
+    bybit.switch()
+    bybit.db.orders = [
+        exchange_order(1, 5, "buy", filled=2.5, ft_is_open=True, status="open", order_filled_date=None),
+        exchange_order(2, 5, "stoploss", order_type="market", stop_price=90.0, price=89.7, ft_is_open=True),
+        exchange_order(3, 5, "sell", order_type="market", price=None, average=110.0),
+        exchange_order(4, 5, "sell", short=True),
+        exchange_order(5, 5, "stoploss", short=True, stop_price=None, ft_price=108.0, filled=10.0, status="closed"),
+        exchange_order(6, 5, "buy", filled=None, status=None, order_type=None, amount=None, average=None),
+    ]
+    rows = bybit.ask(ORDERS_URL).json()["data"]
+    assert rows[0] == {
+        "id": 1, "trade_id": 5, "locked": False, "status": "open", "purpose": "entry", "type": "limit",
+        "order_side": "buy", "pair": "SOL/USDT:USDT", "coin": "SOL", "side": "long", "leverage": 1.0, "price": 100.0, "average_price": 100.0,
+        "filled_pct": 25.0, "created_at": "2026-12-10T08:00:00Z", "filled_at": None}
+    keys = ("purpose", "order_side", "side", "price", "status", "type", "filled_pct")
+    assert [tuple(o[k] for k in keys) for o in rows[1:]] == [
+        ("stop_loss", "sell", "long", 90.0, "open", "market", 0.0),   # its trigger price
+        ("exit", "sell", "long", 100.0, "filled", "market", 100.0),
+        ("entry", "sell", "short", 100.0, "filled", "limit", 100.0),
+        ("stop_loss", "buy", "short", 108.0, "filled", "limit", 100.0),
+        ("entry", "buy", "long", 100.0, "canceled", "unknown", 0.0),
+    ]
+
+
+def test_locked_strategy_orders(bybit):
+    bybit.switch()
+    rows = bybit.ask(ORDERS_URL).json()["data"]
+    assert [(o["trade_id"], o["locked"]) for o in rows] == [(4, True), (5, False), (6, True)]
+    assert rows[0] == {**dict.fromkeys(rows[1]), "id": 4, "trade_id": 4, "locked": True, "status": "filled",
+                       "created_at": "2026-12-10T08:00:00Z", "filled_at": "2026-12-10T08:00:00Z"}
+    bybit.entitlements[USER] = frozenset({"nnfx"})
+    assert not any(o["locked"] for o in bybit.ask(ORDERS_URL).json()["data"])
+
+
+def test_strategy_order_filters(bybit):
+    bybit.switch()
+    for query in ("?side=short", "?purpose=entry"):
+        r = bybit.ask(ORDERS_URL + query)
+        assert (r.status_code, r.json()["detail"]) == (403, "subscription_required")
+    r = bybit.ask(f"{TRADES_URL}?side=short")
+    assert (r.status_code, r.json()["detail"]) == (403, "subscription_required")
+    assert bybit.db.sql == []
+    for bad in ("?purpose=buy", "?status=closed", "?limit=201"):
+        assert bybit.ask(ORDERS_URL + bad).status_code == 422
+    bybit.ask(f"{ORDERS_URL}?status=canceled&purpose=exit&side=short&sort=oldest", SERVICE_TOKEN)
+    count, rows = bybit.db.sql
+    where = (" where not o.ft_is_open and coalesce(o.filled, 0) = 0 and o.ft_order_side not in ('stoploss', "
+             "case when t.is_short then 'sell' else 'buy' end) and t.is_short")
+    assert count.endswith(where) and f"{where} order by o.order_date asc" in rows
+
+
+def test_no_amount_in_any_answer(bybit):
+    """Nobody may see how much money the owner has: no field for it, and none of the stored amounts as a value."""
+    secret = {"amount": 7.7, "max_stake_amount": 777.7, "realized_profit": 0.77, "close_profit_abs": 7.07}
+    bybit.db.trades = [signal_row(5, **secret), closed_row(day(12), 5.0, id=10, **secret)]
+    bybit.db.orders = [exchange_order(1, 5, side, filled=7.7, amount=7.7, ft_amount=7.7, cost=777.7)
+                       for side in ("buy", "sell", "stoploss")]
+    for live in (False, True):
+        bybit.switch(live)
+        for token in (user_token(), SERVICE_TOKEN):
+            for url in ("/v1/strategies", *TRADING_URLS):
+                body = bybit.ask(url, token).json()
+                words = "|".join(names_in(body))
+                for word in ("amount", "stake", "_abs", "cost", "qty", "quantity", "balance", "capital", "usdt", "size"):
+                    assert word not in words, (url, word)
+                assert not {7.7, 777.7, 0.77, 7.07} & set(numbers_in(body)), url
 
 
 # ---------- sign-in ----------
